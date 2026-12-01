@@ -6,6 +6,17 @@
 #include "fusion_sensors.h"
 
 #define SNMP_METRIC_ERROR_SIZE 256
+#define SNMP_MAX_ACTIVE_ALARMS 128
+#define SNMP_ALARM_TEXT_SIZE 256
+#define SNMP_ALARM_TIME_SIZE 64
+
+typedef struct {
+	unsigned long index;
+	int level;
+	unsigned long position;
+	char text[SNMP_ALARM_TEXT_SIZE];
+	char time[SNMP_ALARM_TIME_SIZE];
+} active_alarm_t;
 
 typedef struct {
 	const char *oid;
@@ -22,6 +33,8 @@ int snmp_client_init(const char *host, const char *community,
 		     const char *mib_dir);
 /* Always fills all sensor names and errors, including on request failure. */
 int snmp_client_read_metrics(fusion_module_metrics_t *metrics);
+int snmp_client_read_alarms(active_alarm_t *alarms, size_t capacity,
+			    size_t *count, char *error, size_t error_size);
 void snmp_client_close(void);
 
 #endif

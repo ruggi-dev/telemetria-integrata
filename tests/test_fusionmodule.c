@@ -1,7 +1,13 @@
 #define main fusionmodule_program_main
 #include "../src/fusionmodule_daemon.c"
 #undef main
+#include <net-snmp/net-snmp-config.h>
+#include <net-snmp/net-snmp-includes.h>
+static int test_synch_response(netsnmp_session *session, netsnmp_pdu *request,
+			       netsnmp_pdu **response);
+#define snmp_synch_response test_synch_response
 #include "../src/snmp_metrics.c"
+#undef snmp_synch_response
 
 #include <arpa/inet.h>
 #include <math.h>
@@ -15,6 +21,85 @@
 		exit(EXIT_FAILURE); \
 	} \
 } while (0)
+
+static int mock_alarm_walk;
+static size_t mock_alarm_step;
+
+static int test_synch_response(netsnmp_session *session, netsnmp_pdu *request,
+			       netsnmp_pdu **response)
+{
+	if (!mock_alarm_walk)
+		return snmp_synch_response(session, request, response);
+
+	static const unsigned long indices[] = {46136, 46160, 46166};
+	static const char *texts[] = {
+		"Abnormal bypass voltage(ID:0010-1)", "Illegal open door",
+		"Door open time-out"
+	};
+	static const char *times[] = {
+		"2026-11-25 17:51:15", "2026-11-25 23:21:09",
+		"2026-11-26 15:43:14"
+	};
+	static const long levels[] = {3, 2, 2};
+	static const long positions[] = {0, 1, 1};
+	const oid text_base[] = {1, 3, 6, 1, 4, 1, 2011, 6, 178, 1, 1, 1, 2, 4, 1, 2};
+	const size_t base_length = sizeof(text_base) / sizeof(text_base[0]);
+	size_t row = mock_alarm_step / 2;
+	*response = snmp_pdu_create(SNMP_MSG_RESPONSE);
+	CHECK(*response != NULL);
+	(*response)->errstat = SNMP_ERR_NOERROR;
+
+	if (mock_alarm_step % 2 == 0) {
+		CHECK(request->command == SNMP_MSG_GETNEXT);
+		size_t expected_length = base_length + (row > 0 ? 1 : 0);
+		CHECK(request->variables != NULL &&
+		      request->variables->name_length == expected_length);
+		CHECK(snmp_oid_compare(request->variables->name, base_length,
+				       text_base, base_length) == 0);
+		if (row > 0)
+			CHECK(request->variables->name[base_length] == indices[row - 1]);
+		oid result[MAX_OID_LEN];
+		memcpy(result, text_base, sizeof(text_base));
+		if (row < 3 && mock_alarm_walk != 2) {
+			result[base_length] = indices[row];
+			CHECK(snmp_pdu_add_variable(*response, result, base_length + 1,
+						    ASN_OCTET_STR, texts[row],
+						    strlen(texts[row])) != NULL);
+		} else {
+			result[base_length - 1] = 3;
+			long value = 3;
+			CHECK(snmp_pdu_add_variable(*response, result, base_length,
+						    ASN_INTEGER, &value,
+						    sizeof(value)) != NULL);
+		}
+	} else {
+		CHECK(row < 3 && request->command == SNMP_MSG_GET);
+		const int columns[] = {3, 5, 6};
+		netsnmp_variable_list *variable = request->variables;
+		for (size_t i = 0; i < 3; i++) {
+			oid expected[MAX_OID_LEN];
+			memcpy(expected, text_base, sizeof(text_base));
+			expected[base_length - 1] = columns[i];
+			expected[base_length] = indices[row];
+			CHECK(variable != NULL &&
+			      snmp_oid_compare(variable->name, variable->name_length,
+					       expected, base_length + 1) == 0);
+			const void *value = i == 0 ? (const void *)&levels[row] :
+				i == 1 ? (const void *)times[row] :
+				(const void *)&positions[row];
+			size_t value_length = i == 1 ? strlen(times[row]) : sizeof(long);
+			u_char type = i == 0 ? ASN_INTEGER :
+				i == 1 ? ASN_OCTET_STR : ASN_GAUGE;
+			CHECK(snmp_pdu_add_variable(*response, expected, base_length + 1,
+						    type, value, value_length) != NULL);
+			variable = variable->next_variable;
+		}
+		CHECK(variable == NULL);
+	}
+	mock_alarm_step++;
+	snmp_free_pdu(request);
+	return STAT_SUCCESS;
+}
 
 static void set_test_oids(void)
 {
@@ -123,9 +208,10 @@ static void test_csv_output(void)
 	CHECK(csv != NULL && log_file != NULL);
 	daemon_log_t log = {.file = log_file};
 	fusion_module_metrics_t metrics;
+	alarm_counts_t alarms = {.critical = 1, .major = 2, .minor = 3};
 	initialize_metrics(&metrics, "Timeout SNMP");
 	CHECK(write_cycle_results(csv, &log, "2026-01-02 03:04:05.123", 42, 0.5,
-				  &metrics, -1) == 0);
+				  &metrics, &alarms, -1) == 0);
 	CHECK(fseek(csv, 0, SEEK_SET) == 0);
 	char line[1024];
 	CHECK(fgets(line, sizeof(line), csv) != NULL);
@@ -137,8 +223,94 @@ static void test_csv_output(void)
 		CHECK(strstr(line, "\"\",\"") != NULL);
 		CHECK(strstr(line, "\"Timeout SNMP\"") != NULL);
 	}
+	CHECK(fgets(line, sizeof(line), csv) != NULL);
+	CHECK(strstr(line, "\"alarms_critical\",\"1\",\"count\"") != NULL);
+	CHECK(fgets(line, sizeof(line), csv) != NULL);
+	CHECK(strstr(line, "\"alarms_major\",\"2\",\"count\"") != NULL);
+	CHECK(fgets(line, sizeof(line), csv) != NULL);
+	CHECK(strstr(line, "\"alarms_minor\",\"3\",\"count\"") != NULL);
 	CHECK(fgets(line, sizeof(line), csv) == NULL);
 	CHECK(fclose(csv) == 0);
+	CHECK(daemon_log_close(&log) == 0);
+}
+
+static void test_alarm_change_logging(void)
+{
+	FILE *csv = tmpfile();
+	FILE *events = tmpfile();
+	FILE *log_file = tmpfile();
+	CHECK(csv != NULL && events != NULL && log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	active_alarm_t previous[] = {
+		{.index = 46136, .level = 1, .position = 12, .text = "Old alarm",
+		 .time = "2026-01-01 01:02:03"}
+	};
+	active_alarm_t current[] = {
+		{.index = 46160, .level = 2, .position = 4, .text = "Door open",
+		 .time = "2026-01-01 02:03:04"}
+	};
+	char line[512];
+	CHECK(record_alarm_changes(csv, events, &log, "2026-01-02 03:04:05.123",
+				   previous, 1, current, 1) == 0);
+	CHECK(fseek(csv, 0, SEEK_SET) == 0);
+	CHECK(fgets(line, sizeof(line), csv) != NULL);
+	CHECK(strstr(line, "\"2026-01-01 02:03:04\",\"alarm\",\"NUOVO\"") != NULL);
+	CHECK(strstr(line, "\"alarm\",\"NUOVO\",\"#46160 | Major | Door open") != NULL);
+	CHECK(strstr(line, "rilevato:") == NULL);
+	CHECK(strstr(line, "ora ECC800: 2026-01-01 02:03:04") != NULL);
+	CHECK(fgets(line, sizeof(line), csv) != NULL);
+	CHECK(strstr(line, "\"2026-01-02 03:04:05.123\",\"alarm\",\"RIENTRATO\"") != NULL);
+	CHECK(strstr(line, "\"alarm\",\"RIENTRATO\",\"#46136 | Critical | Old alarm") != NULL);
+	CHECK(strstr(line, "ora ECC800: 2026-01-01 01:02:03") != NULL);
+	CHECK(fgets(line, sizeof(line), csv) == NULL);
+	CHECK(fseek(events, 0, SEEK_SET) == 0);
+	CHECK(fgets(line, sizeof(line), events) != NULL);
+	CHECK(strstr(line, "Inizio ECC800: 2026-01-01 02:03:04") != NULL);
+	CHECK(strstr(line, "2026-01-02 03:04:05.123") == NULL);
+	CHECK(strstr(line, "NUOVO | Major | #46160 | Door open") != NULL);
+	CHECK(fgets(line, sizeof(line), events) != NULL);
+	CHECK(strstr(line, "Inizio ECC800: 2026-01-01 01:02:03") != NULL);
+	CHECK(strstr(line, "Rientro rilevato: 2026-01-02 03:04:05.123") != NULL);
+	CHECK(strstr(line, "RIENTRATO | Critical | #46136 | Old alarm") != NULL);
+	CHECK(fgets(line, sizeof(line), events) == NULL);
+	alarm_counts_t counts = count_alarm_levels(current, 1);
+	CHECK(counts.critical == 0 && counts.major == 1 && counts.minor == 0);
+	CHECK(fclose(csv) == 0);
+	CHECK(fclose(events) == 0);
+	CHECK(daemon_log_close(&log) == 0);
+}
+
+static void test_existing_alarms_keep_individual_times(void)
+{
+	FILE *csv = tmpfile();
+	FILE *events = tmpfile();
+	FILE *log_file = tmpfile();
+	CHECK(csv != NULL && events != NULL && log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	active_alarm_t alarms[] = {
+		{.index = 1, .level = 2, .text = "One", .time = "2026-11-25 17:51:15"},
+		{.index = 2, .level = 2, .text = "Two", .time = "2026-11-25 23:21:09"},
+		{.index = 3, .level = 3, .text = "Three", .time = "2026-11-26 15:43:14"},
+		{.index = 4, .level = 3, .text = "No time"}
+	};
+	CHECK(record_alarm_changes(csv, events, &log, "2026-11-30 16:00:00",
+				   NULL, 0, alarms, 4) == 0);
+	CHECK(fseek(csv, 0, SEEK_SET) == 0);
+	const char *expected[] = {
+		"\"2026-11-25 17:51:15\",\"alarm\",\"NUOVO\"",
+		"\"2026-11-25 23:21:09\",\"alarm\",\"NUOVO\"",
+		"\"2026-11-26 15:43:14\",\"alarm\",\"NUOVO\"",
+		"\"non disponibile\",\"alarm\",\"NUOVO\""
+	};
+	char line[512];
+	for (size_t i = 0; i < 4; i++) {
+		CHECK(fgets(line, sizeof(line), csv) != NULL);
+		CHECK(strstr(line, expected[i]) != NULL);
+		CHECK(strstr(line, "2026-11-30 16:00:00") == NULL);
+	}
+	CHECK(strstr(line, "ora ECC800: non disponibile") != NULL);
+	CHECK(fclose(csv) == 0);
+	CHECK(fclose(events) == 0);
 	CHECK(daemon_log_close(&log) == 0);
 }
 
@@ -310,6 +482,33 @@ static void test_snmp_timeout(void)
 		mib_dir = mib;
 	}
 	CHECK(snmp_client_init(host, "test-community", mib_dir) == 0);
+	mock_alarm_walk = 1;
+	mock_alarm_step = 0;
+	active_alarm_t alarms[SNMP_MAX_ACTIVE_ALARMS];
+	size_t count = 0;
+	char alarm_error[SNMP_METRIC_ERROR_SIZE];
+	int alarm_status = snmp_client_read_alarms(alarms, SNMP_MAX_ACTIVE_ALARMS,
+						   &count, alarm_error,
+						   sizeof(alarm_error));
+	if (alarm_status != 0)
+		fprintf(stderr, "Lettura allarmi simulati fallita: %s (passo %zu)\n",
+			alarm_error, mock_alarm_step);
+	CHECK(alarm_status == 0);
+	CHECK(mock_alarm_step == 7 && count == 3);
+	CHECK(alarms[0].index == 46136 && alarms[0].level == 3 &&
+	      alarms[0].position == 0 &&
+	      strcmp(alarms[0].text, "Abnormal bypass voltage(ID:0010-1)") == 0 &&
+	      strcmp(alarms[0].time, "2026-11-25 17:51:15") == 0);
+	CHECK(alarms[1].index == 46160 && alarms[1].level == 2 &&
+	      alarms[1].position == 1 && strcmp(alarms[1].text, "Illegal open door") == 0);
+	CHECK(alarms[2].index == 46166 && alarms[2].level == 2 &&
+	      strcmp(alarms[2].time, "2026-11-26 15:43:14") == 0);
+	mock_alarm_walk = 2;
+	mock_alarm_step = 0;
+	CHECK(snmp_client_read_alarms(alarms, SNMP_MAX_ACTIVE_ALARMS, &count,
+				      alarm_error, sizeof(alarm_error)) == 0);
+	CHECK(mock_alarm_step == 1 && count == 0);
+	mock_alarm_walk = 0;
 	fusion_module_metrics_t metrics;
 	CHECK(snmp_client_read_metrics(&metrics) == -1);
 	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++)
@@ -321,12 +520,12 @@ static void test_snmp_timeout(void)
 	daemon_log_t log = {.file = log_file};
 	struct timespec start, end;
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
-	CHECK(run_monitor(csv, "test.csv", &log, 1, 1) == EXIT_SUCCESS);
+	CHECK(run_monitor(csv, NULL, "test.csv", &log, 1, 1) == EXIT_SUCCESS);
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
 	CHECK(seconds_between(&start, &end) >= 1.0);
 	CHECK(fseek(csv, 0, SEEK_SET) == 0);
 	char line[1024];
-	for (size_t i = 0; i < FUSION_SENSOR_COUNT + 2; i++)
+	for (size_t i = 0; i < FUSION_SENSOR_COUNT + 2 + 3; i++)
 		CHECK(fgets(line, sizeof(line), csv) != NULL);
 	CHECK(fgets(line, sizeof(line), csv) == NULL);
 	CHECK(fclose(csv) == 0);
@@ -334,7 +533,7 @@ static void test_snmp_timeout(void)
 	csv = tmpfile();
 	CHECK(csv != NULL);
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
-	CHECK(run_monitor(csv, "test.csv", &log, 2, 1) == EXIT_SUCCESS);
+	CHECK(run_monitor(csv, NULL, "test.csv", &log, 2, 1) == EXIT_SUCCESS);
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
 	CHECK(seconds_between(&start, &end) >= 1.0);
 	CHECK(fseek(csv, 0, SEEK_END) == 0);
@@ -353,6 +552,8 @@ int main(void)
 	test_snmp_invalid_values();
 	test_system_metrics();
 	test_csv_output();
+	test_alarm_change_logging();
+	test_existing_alarms_keep_individual_times();
 	test_report_error();
 	test_command_options();
 	test_advance_deadline();

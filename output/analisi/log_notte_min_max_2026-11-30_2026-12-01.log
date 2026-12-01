@@ -1,0 +1,27 @@
+LOG NOTTATA - MINIMI E MASSIMI
+Fonte    : fusionmodule-daemon_2026-11-30_16-56-15_2ycE6v.csv
+Finestra : 30/11/2026 22:00 - 01/12/2026 06:00 (ora locale PC)
+Campioni : 30/11 22:00:00 - 01/12 05:59:59
+
+METRICA                                                               MIN ORA MIN                MAX ORA MAX              MEDIA      N  UNITA
+--------------------------------------------------------------------------------------------------------------------------------------------
+snmp/hwNetCol5000A010AverageColdAisleTemperature.4121               18.20 30/11 23:39:07        24.60 30/11 22:24:27        21.52  28800  C
+snmp/hwNetCol5000A010AverageColdAisleTemperature.4122               20.60 30/11 23:41:11        25.90 01/12 03:52:12        22.75  28800  C
+snmp/hwNetCol5000A010AverageReturnAirTemperature.4121               25.30 30/11 23:41:31        33.10 01/12 00:04:29        29.02  28800  C
+snmp/hwNetCol5000A010AverageReturnAirTemperature.4122               26.80 01/12 02:30:32        33.90 01/12 00:05:27        28.89  28800  C
+snmp/hwNetCol5000A010AverageSupplyAirTemperature.4121               16.60 30/11 23:38:23        27.60 01/12 00:39:48        22.27  28800  C
+snmp/hwNetCol5000A010AverageSupplyAirTemperature.4122               13.20 30/11 23:34:55        31.30 01/12 00:39:39        22.43  28800  C
+snmp/hwNetCol5000A010PsuInputPower.4121                             30.00 30/11 22:00:00        31.00 30/11 22:00:11        30.02  28800  W
+snmp/hwNetCol5000A010PsuInputPower.4122                             34.00 30/11 22:36:26       242.00 30/11 23:02:00        87.36  28800  W
+snmp/hwPowerModuleDcOutputPower.111                                 45.90 30/11 22:02:50        47.70 30/11 22:00:41        46.83  28800  raw/10
+snmp/hwTempHumTempSensor.4123                                       32.50 01/12 02:16:24        40.40 01/12 00:02:51        37.38  28800  C
+snmp/hwTempHumTempSensor.4124                                       17.50 30/11 23:38:25        27.50 01/12 00:03:21        22.92  28800  C
+snmp/hwUPS2000GALoadRatio.4118                                      10.70 30/11 22:29:55        12.30 01/12 01:12:40        11.32  28800  %
+snmp/hwUPS2000GALoadRatio.4119                                      10.80 01/12 00:44:11        12.10 30/11 23:31:17        11.35  28800  %
+snmp/hwUPS2000GAOutputActivePower.4118                               0.90 30/11 22:29:56         1.10 30/11 22:12:01         1.00  28800  kW
+snmp/hwUPS2000GAOutputActivePower.4119                               0.90 30/11 22:29:39         1.10 30/11 22:04:07         1.01  28800  kW
+system/alarms_critical                                               0.00 30/11 22:00:00         0.00 30/11 22:00:00         0.00  28800  count
+system/alarms_major                                                  2.00 30/11 22:00:00         3.00 30/11 22:56:41         2.02  28800  count
+system/alarms_minor                                                  1.00 30/11 22:00:00         1.00 30/11 22:00:00         1.00  28800  count
+system/cpu_usage                                                     0.00 30/11 22:00:11        42.86 30/11 22:42:19         1.16  28800  %
+system/io_throughput                                                 0.00 30/11 22:00:01       123.71 01/12 00:42:20         0.04  28800  MB/s

@@ -16,6 +16,18 @@
 
 #define RESPONSE_SIZE 65536
 #define DASHBOARD_SIZE 4096
+#define ALARM_HISTORY_LIMIT 10
+#define ALARM_HISTORY_ENTRY_SIZE 768
+#define ALARM_HISTORY_SIZE (ALARM_HISTORY_LIMIT * ALARM_HISTORY_ENTRY_SIZE + 128)
+
+static const char command_help[] =
+	"📋 Comandi disponibili:\n"
+	"/temperatura - temperature aggiornate\n"
+	"/alimentazione - alimentazione aggiornata\n"
+	"/sistema - CPU e I/O aggiornati\n"
+	"/allarmi - ultimi eventi di allarme\n"
+	"/dashboard - ultimo campione completo\n"
+	"/aiuto - mostra i comandi";
 
 enum {
 	CSV_TIMESTAMP,
@@ -31,6 +43,17 @@ enum {
 	SYSTEM_CPU,
 	SYSTEM_IO,
 	SYSTEM_METRIC_COUNT
+};
+
+enum {
+	ALARM_CRITICAL,
+	ALARM_MAJOR,
+	ALARM_MINOR,
+	ALARM_COUNT_METRIC_COUNT
+};
+
+static const char *alarm_count_metrics[] = {
+	"alarms_critical", "alarms_major", "alarms_minor"
 };
 
 enum {
@@ -70,8 +93,30 @@ typedef struct {
 
 typedef struct {
 	char timestamp[64];
-	dashboard_value_t values[FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT];
+	dashboard_value_t values[FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT +
+				 ALARM_COUNT_METRIC_COUNT];
 } dashboard_sample_t;
+
+typedef enum {
+	VIEW_NONE,
+	VIEW_TEMPERATURE,
+	VIEW_POWER,
+	VIEW_SYSTEM
+} dashboard_view_t;
+
+typedef struct {
+	dashboard_view_t view;
+	int64_t message_id;
+	int pending;
+	double next_send;
+} live_view_t;
+
+typedef struct {
+	int active;
+	int64_t update_id;
+	size_t position;
+	char text[ALARM_HISTORY_SIZE];
+} history_delivery_t;
 
 typedef struct {
 	dashboard_sample_t current;
@@ -83,7 +128,16 @@ typedef struct {
 	size_t length;
 } response_t;
 
+typedef struct {
+	int connected;
+	int announced;
+	int outage_pending;
+	char failure_reason[128];
+	double retry_after_until;
+} telegram_connection_t;
+
 static volatile sig_atomic_t stopping;
+static int monotonic_seconds(double *seconds);
 
 // Funzione per validare le etichette dei sensori prima di iniziare il ciclo principale.
 static int validate_sensor_labels(void)
@@ -102,8 +156,7 @@ static int validate_sensor_labels(void)
 
 static void handle_stop_signal(int signal_number)
 {
-	(void)signal_number;
-	stopping = 1;
+	stopping = signal_number;
 }
 
 static int parse_csv_line(char *line, char *fields[CSV_FIELDS])
@@ -153,6 +206,13 @@ static int read_csv_row(csv_reader_t *reader, char *line,
 	if (status != 0)
 		return -1;
 
+	if (strcmp(fields[CSV_SOURCE], "alarm") == 0) {
+		int valid_event = strcmp(fields[CSV_METRIC], "NUOVO") == 0 ||
+			strcmp(fields[CSV_METRIC], "RIENTRATO") == 0;
+		return valid_event && fields[CSV_VALUE][0] != '\0' &&
+			fields[CSV_ERROR][0] == '\0' ? 0 : -1;
+	}
+
 	int is_system = strcmp(fields[CSV_SOURCE], "system") == 0;
 	int is_cpu = strcmp(fields[CSV_METRIC], "cpu_usage") == 0;
 	if (is_system && is_cpu) {
@@ -167,7 +227,9 @@ static int read_csv_row(csv_reader_t *reader, char *line,
 	}
 
 	size_t row = reader->next_row;
-	if (row >= FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT)
+	const size_t total_rows = FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT +
+		ALARM_COUNT_METRIC_COUNT;
+	if (row >= total_rows)
 		return -1;
 	int timestamp_matches = strcmp(fields[CSV_TIMESTAMP], reader->current.timestamp) == 0;
 	if (!timestamp_matches)
@@ -179,11 +241,18 @@ static int read_csv_row(csv_reader_t *reader, char *line,
 		if (!is_system || !is_io)
 			return -1;
 	}
-	if (row >= SYSTEM_METRIC_COUNT) {
+	if (row >= SYSTEM_METRIC_COUNT &&
+	    row < SYSTEM_METRIC_COUNT + FUSION_SENSOR_COUNT) {
 		int is_snmp = strcmp(fields[CSV_SOURCE], "snmp") == 0;
 		const char *expected_oid = sensor_oids[row - SYSTEM_METRIC_COUNT];
 		int oid_matches = strcmp(fields[CSV_METRIC], expected_oid) == 0;
 		if (!is_snmp || !oid_matches)
+			return -1;
+	} else if (row >= SYSTEM_METRIC_COUNT + FUSION_SENSOR_COUNT) {
+		size_t alarm_index = row - SYSTEM_METRIC_COUNT - FUSION_SENSOR_COUNT;
+		int is_system = strcmp(fields[CSV_SOURCE], "system") == 0;
+		if (!is_system || strcmp(fields[CSV_METRIC],
+					 alarm_count_metrics[alarm_index]) != 0)
 			return -1;
 	}
 
@@ -208,7 +277,7 @@ static int read_csv_row(csv_reader_t *reader, char *line,
 	}
 
 	reader->next_row++;
-	if (reader->next_row == FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT) {
+	if (reader->next_row == total_rows) {
 		*sample = reader->current;
 		reader->next_row = 0;
 		return 1;
@@ -304,6 +373,173 @@ static int append_text(char *buffer, size_t size, size_t *used,
 	return 0;
 }
 
+static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS])
+{
+	const char marker[] = " | ora ECC800: ";
+	const char *time_marker = NULL;
+	for (const char *match = strstr(fields[CSV_VALUE], marker);
+	     match != NULL; match = strstr(match + 1, marker))
+		time_marker = match;
+	int is_returned = strcmp(fields[CSV_METRIC], "RIENTRATO") == 0;
+	const char *start = "non disponibile";
+	const char *description_end = fields[CSV_VALUE] + strlen(fields[CSV_VALUE]);
+	if (time_marker != NULL) {
+		start = time_marker + sizeof(marker) - 1;
+		description_end = time_marker;
+		const char *position = NULL;
+		for (const char *match = strstr(fields[CSV_VALUE], " | posizione ");
+		     match != NULL && match < time_marker;
+		     match = strstr(match + 1, " | posizione "))
+			position = match;
+		if (!is_returned && position != NULL) {
+			const char *detected = strstr(position, " | rilevato: ");
+			if (detected != NULL && detected < time_marker)
+				description_end = detected;
+		}
+		if (*start == '\0')
+			start = "non disponibile";
+	}
+	char description[ALARM_HISTORY_ENTRY_SIZE];
+	size_t description_length = (size_t)(description_end - fields[CSV_VALUE]);
+	if (description_length >= sizeof(description))
+		return -1;
+	memcpy(description, fields[CSV_VALUE], description_length);
+	description[description_length] = '\0';
+
+	char *index = description;
+	char *level = strstr(index, " | ");
+	char *text = level != NULL ? strstr(level + 3, " | ") : NULL;
+	if (level != NULL && text != NULL && index[0] == '#') {
+		*level = '\0';
+		level += 3;
+		*text = '\0';
+		text += 3;
+	} else {
+		index = NULL;
+		level = NULL;
+		text = description;
+	}
+
+	char *position = NULL;
+	for (char *match = strstr(text, " | posizione "); match != NULL;
+	     match = strstr(match + 1, " | posizione "))
+		position = match;
+	if (position != NULL) {
+		char *number = position + strlen(" | posizione ");
+		int valid_position = *number != '\0';
+		for (char *p = number; *p != '\0'; p++) {
+			if (*p < '0' || *p > '9')
+				valid_position = 0;
+		}
+		if (valid_position) {
+			*position = '\0';
+			position = number;
+		} else {
+			position = NULL;
+		}
+	}
+
+	const char *indicator = "⚪";
+	if (is_returned)
+		indicator = "🟢";
+	else if (level != NULL && strcmp(level, "Critical") == 0)
+		indicator = "🔴";
+	else if (level != NULL && strcmp(level, "Major") == 0)
+		indicator = "🟠";
+	else if (level != NULL && strcmp(level, "Minor") == 0)
+		indicator = "🟡";
+	else if (level != NULL && strcmp(level, "Warning") == 0)
+		indicator = "🔵";
+
+	size_t used = 0;
+	if (append_text(buffer, size, &used, "%s %s", indicator, fields[CSV_METRIC]) != 0 ||
+	    (level != NULL && append_text(buffer, size, &used, " · %s", level) != 0) ||
+	    (index != NULL && append_text(buffer, size, &used, " · %s", index) != 0) ||
+	    append_text(buffer, size, &used, "\n%s\nInizio ECC800: %s", text, start) != 0 ||
+	    (position != NULL && append_text(buffer, size, &used, "\nPosizione: %s", position) != 0) ||
+	    (is_returned && append_text(buffer, size, &used, "\nRientro rilevato: %s",
+					fields[CSV_TIMESTAMP]) != 0) ||
+	    (!is_returned && time_marker == NULL &&
+	     append_text(buffer, size, &used, "\nRilevato: %s", fields[CSV_TIMESTAMP]) != 0))
+		return -1;
+	return 0;
+}
+
+static int format_alarm_history(const char *csv_path, char *buffer, size_t size)
+{
+	char entries[ALARM_HISTORY_LIMIT][ALARM_HISTORY_ENTRY_SIZE] = {{0}};
+	size_t count = 0;
+	size_t next = 0;
+	FILE *csv = fopen(csv_path, "r");
+	if (csv == NULL) {
+		perror("Apertura CSV per storico allarmi");
+		return -1;
+	}
+
+	char *line = NULL;
+	size_t capacity = 0;
+	ssize_t length = getline(&line, &capacity, csv);
+	if (length < 0 ||
+	    strcmp(line, "\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n") != 0) {
+		fprintf(stderr, "Intestazione CSV non valida per lo storico allarmi.\n");
+		free(line);
+		fclose(csv);
+		return -1;
+	}
+
+	char *fields[CSV_FIELDS];
+	int status = 0;
+	while ((length = getline(&line, &capacity, csv)) >= 0) {
+		if (length == 0 || line[length - 1] != '\n')
+			break;
+		if (parse_csv_line(line, fields) != 0) {
+			status = -1;
+			break;
+		}
+		if (strcmp(fields[CSV_SOURCE], "alarm") != 0)
+			continue;
+		int valid_event = strcmp(fields[CSV_METRIC], "NUOVO") == 0 ||
+			strcmp(fields[CSV_METRIC], "RIENTRATO") == 0;
+		if (!valid_event || fields[CSV_VALUE][0] == '\0' ||
+		    fields[CSV_ERROR][0] != '\0') {
+			status = -1;
+			break;
+		}
+		if (format_alarm_entry(entries[next], sizeof(entries[next]), fields) != 0) {
+			status = -1;
+			break;
+		}
+		next = (next + 1) % ALARM_HISTORY_LIMIT;
+		if (count < ALARM_HISTORY_LIMIT)
+			count++;
+	}
+	if (ferror(csv))
+		status = -1;
+	free(line);
+	if (fclose(csv) != 0)
+		status = -1;
+	if (status != 0) {
+		fprintf(stderr, "Lettura CSV non valida durante lo storico allarmi.\n");
+		return -1;
+	}
+
+	size_t used = 0;
+	if (count == 0)
+		return append_text(buffer, size, &used,
+				   "📋 Storico allarmi\nNessun evento nel CSV.\n");
+	if (append_text(buffer, size, &used, "📋 Storico allarmi · ultimi %zu\n",
+			count) != 0)
+		return -1;
+	size_t first = (next + ALARM_HISTORY_LIMIT - count) % ALARM_HISTORY_LIMIT;
+	for (size_t i = 0; i < count; i++) {
+		size_t index = (first + i) % ALARM_HISTORY_LIMIT;
+		if (append_text(buffer, size, &used, i == 0 ? "\n%s" : "\n\n%s",
+				entries[index]) != 0)
+			return -1;
+	}
+	return 0;
+}
+
 static int append_value(char *buffer, size_t size, size_t *used,
 			const char *label, const dashboard_value_t *value)
 {
@@ -326,41 +562,89 @@ static int append_sensors(char *buffer, size_t size, size_t *used,
 	return 0;
 }
 
+static int append_system(char *buffer, size_t size, size_t *used,
+			 const dashboard_sample_t *sample)
+{
+	if (append_text(buffer, size, used, "🖥 SISTEMA LOCALE\n") != 0 ||
+	    append_value(buffer, size, used, "CPU", &sample->values[SYSTEM_CPU]) != 0 ||
+	    append_value(buffer, size, used, "I/O dischi", &sample->values[SYSTEM_IO]) != 0)
+		return -1;
+	return 0;
+}
+
+static int append_temperatures(char *buffer, size_t size, size_t *used,
+			       const dashboard_sample_t *sample)
+{
+	if (append_text(buffer, size, used, "🌡 TEMPERATURE\n") != 0 ||
+	    append_sensors(buffer, size, used, sample, 0, SENSOR_PSU_START) != 0 ||
+	    append_sensors(buffer, size, used, sample, SENSOR_ENVIRONMENT_START,
+			   SENSOR_UPS_START) != 0)
+		return -1;
+	return 0;
+}
+
+static int append_power(char *buffer, size_t size, size_t *used,
+			const dashboard_sample_t *sample)
+{
+	if (append_text(buffer, size, used, "⚡ ALIMENTAZIONE\n") != 0 ||
+	    append_sensors(buffer, size, used, sample, SENSOR_PSU_START,
+			   SENSOR_ENVIRONMENT_START) != 0 ||
+	    append_sensors(buffer, size, used, sample, SENSOR_UPS_START,
+			   FUSION_SENSOR_COUNT) != 0)
+		return -1;
+	return 0;
+}
+
+static int append_alarm_count(char *buffer, size_t size, size_t *used,
+			      const char *label, const dashboard_value_t *value)
+{
+	if (!value->available)
+		return append_text(buffer, size, used, "%s: non disponibile\n", label);
+	return append_text(buffer, size, used, "%s: %.0f\n", label,
+			   strtod(value->value, NULL));
+}
+
 static int format_dashboard(char *buffer, size_t size, const dashboard_sample_t *sample)
 {
 	size_t used = 0;
-	int status = append_text(buffer, size, &used, "FUSIONMODULE 800\nCampione: %s\n\n"
-				 "SISTEMA LOCALE\n", sample->timestamp);
-	if (status != 0)
+	if (append_text(buffer, size, &used, "📊 FUSIONMODULE 800\nCampione: %s\n\n",
+			sample->timestamp) != 0 ||
+	    append_system(buffer, size, &used, sample) != 0 ||
+	    append_text(buffer, size, &used, "\n") != 0 ||
+	    append_temperatures(buffer, size, &used, sample) != 0 ||
+	    append_text(buffer, size, &used, "\n") != 0 ||
+	    append_power(buffer, size, &used, sample) != 0)
 		return -1;
-	status = append_value(buffer, size, &used, "CPU", &sample->values[SYSTEM_CPU]);
-	if (status != 0)
-		return -1;
-	status = append_value(buffer, size, &used, "I/O dischi", &sample->values[SYSTEM_IO]);
-	if (status != 0)
-		return -1;
-	status = append_text(buffer, size, &used, "\nTEMPERATURE\n");
-	if (status != 0)
-		return -1;
-	status = append_sensors(buffer, size, &used, sample, 0, SENSOR_PSU_START);
-	if (status != 0)
-		return -1;
-	status = append_sensors(buffer, size, &used, sample, SENSOR_ENVIRONMENT_START,
-				SENSOR_UPS_START);
-	if (status != 0)
-		return -1;
-	status = append_text(buffer, size, &used, "\nALIMENTAZIONE\n");
-	if (status != 0)
-		return -1;
-	status = append_sensors(buffer, size, &used, sample, SENSOR_PSU_START,
-				SENSOR_ENVIRONMENT_START);
-	if (status != 0)
-		return -1;
-	status = append_sensors(buffer, size, &used, sample, SENSOR_UPS_START,
-				FUSION_SENSOR_COUNT);
-	if (status != 0)
+	size_t alarms = FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT;
+	if (append_text(buffer, size, &used, "\n🚨 ALLARMI ATTIVI\n") != 0 ||
+	    append_alarm_count(buffer, size, &used, "🔴 Critical",
+			       &sample->values[alarms + ALARM_CRITICAL]) != 0 ||
+	    append_alarm_count(buffer, size, &used, "🟠 Major",
+			       &sample->values[alarms + ALARM_MAJOR]) != 0 ||
+	    append_alarm_count(buffer, size, &used, "🟡 Minor",
+			       &sample->values[alarms + ALARM_MINOR]) != 0)
 		return -1;
 	return 0;
+}
+
+static int format_live_view(char *buffer, size_t size, dashboard_view_t view,
+			    const dashboard_sample_t *sample, int have_sample)
+{
+	size_t used = 0;
+	if (!have_sample)
+		return append_text(buffer, size, &used,
+				   "⌛ Campione non ancora disponibile; la vista si aggiornera automaticamente.");
+	if (append_text(buffer, size, &used, "📊 FUSIONMODULE 800\nCampione: %s\n\n",
+			sample->timestamp) != 0)
+		return -1;
+	if (view == VIEW_TEMPERATURE)
+		return append_temperatures(buffer, size, &used, sample);
+	if (view == VIEW_POWER)
+		return append_power(buffer, size, &used, sample);
+	if (view == VIEW_SYSTEM)
+		return append_system(buffer, size, &used, sample);
+	fprintf(stderr, "Vista dashboard non valida.\n");
+	return -1;
 }
 
 static size_t receive_response(char *data, size_t size, size_t count, void *context)
@@ -498,11 +782,70 @@ static CURLcode configure_curl(CURL *curl, const char *url, curl_mime *form,
 	return curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 }
 
+static void record_telegram_transport(telegram_connection_t *connection, CURLcode status)
+{
+	if (status == CURLE_OK) {
+		if (connection->connected < 0 && connection->announced)
+			fprintf(stderr, "Telegram: comunicazione ripristinata.\n");
+		connection->connected = 1;
+		return;
+	}
+	if (connection->connected >= 0) {
+		const char *reason = curl_easy_strerror(status);
+		fprintf(stderr, "Telegram: comunicazione interrotta: %s\n", reason);
+		if (!connection->outage_pending) {
+			snprintf(connection->failure_reason, sizeof(connection->failure_reason),
+				 "%s", reason);
+			connection->outage_pending = 1;
+		}
+	}
+	connection->connected = -1;
+}
+
+static int defer_rate_limited_request(telegram_connection_t *connection,
+				      unsigned int *retry_seconds)
+{
+	if (connection->retry_after_until <= 0)
+		return 0;
+	double now;
+	if (monotonic_seconds(&now) != 0) {
+		perror("Orologio monotono");
+		return -1;
+	}
+	double remaining = connection->retry_after_until - now;
+	if (remaining <= 0)
+		return 0;
+	if (remaining >= UINT32_MAX)
+		*retry_seconds = UINT32_MAX;
+	else {
+		*retry_seconds = (unsigned int)remaining;
+		if ((double)*retry_seconds < remaining)
+			(*retry_seconds)++;
+	}
+	return 1;
+}
+
+static int remember_rate_limit(telegram_connection_t *connection,
+			       unsigned int retry_seconds)
+{
+	double now;
+	if (monotonic_seconds(&now) != 0) {
+		perror("Orologio monotono");
+		return -1;
+	}
+	double deadline = now + retry_seconds;
+	if (deadline > connection->retry_after_until)
+		connection->retry_after_until = deadline;
+	return 0;
+}
+
 static telegram_result_t perform_telegram_request(CURL *curl, response_t *response,
 						  int64_t *message_id,
-						  unsigned int *retry_seconds)
+						  unsigned int *retry_seconds,
+						  telegram_connection_t *connection)
 {
 	CURLcode status = curl_easy_perform(curl);
+	record_telegram_transport(connection, status);
 	if (status != CURLE_OK) {
 		fprintf(stderr, "Telegram: errore rete: %s\n", curl_easy_strerror(status));
 		return TELEGRAM_ERROR;
@@ -515,13 +858,20 @@ static telegram_result_t perform_telegram_request(CURL *curl, response_t *respon
 		return TELEGRAM_ERROR;
 	}
 
-	return parse_telegram_response(response->data, http_status, message_id, retry_seconds);
+	telegram_result_t result = parse_telegram_response(response->data, http_status,
+							   message_id, retry_seconds);
+	if (http_status == 429 && remember_rate_limit(connection, *retry_seconds) != 0)
+		return TELEGRAM_ERROR;
+	return result;
 }
 
 static telegram_result_t send_dashboard(const char *api_base, const char *token,
 					const char *chat_id, const char *text,
-					int64_t *message_id, unsigned int *retry_seconds)
+					int64_t *message_id, unsigned int *retry_seconds,
+					telegram_connection_t *connection)
 {
+	if (defer_rate_limited_request(connection, retry_seconds) != 0)
+		return TELEGRAM_ERROR;
 	char url[512], id[32];
 	const char *method = *message_id == 0 ? "sendMessage" : "editMessageText";
 	int length = snprintf(url, sizeof(url), "%s/bot%s/%s", api_base, token, method);
@@ -552,12 +902,447 @@ static telegram_result_t send_dashboard(const char *api_base, const char *token,
 		if (status != CURLE_OK) {
 			fprintf(stderr, "Telegram: configurazione richiesta fallita.\n");
 		} else {
-			outcome = perform_telegram_request(curl, &response, message_id, retry_seconds);
+			outcome = perform_telegram_request(curl, &response, message_id,
+							   retry_seconds, connection);
 		}
 	}
 	curl_mime_free(form);
 	curl_easy_cleanup(curl);
 	return outcome;
+}
+
+static int send_alarm_history(const char *api_base, const char *token,
+			      const char *chat_id, history_delivery_t *history,
+			      unsigned int *retry_seconds,
+			      telegram_connection_t *connection)
+{
+	const char *cursor = history->text + history->position;
+	size_t remaining = strlen(cursor);
+	while (remaining > 0) {
+		size_t length = remaining;
+		const char *next = cursor + remaining;
+		if (length >= DASHBOARD_SIZE) {
+			const char *boundary = NULL;
+			for (const char *match = strstr(cursor, "\n\n");
+			     match != NULL && (size_t)(match - cursor) < DASHBOARD_SIZE;
+			     match = strstr(match + 2, "\n\n"))
+				boundary = match;
+			if (boundary == NULL || boundary == cursor) {
+				fprintf(stderr, "Telegram: evento di allarme troppo lungo.\n");
+				return -2;
+			}
+			length = (size_t)(boundary - cursor);
+			next = boundary + 2;
+		}
+		char message[DASHBOARD_SIZE];
+		memcpy(message, cursor, length);
+		message[length] = '\0';
+		int64_t message_id = 0;
+		if (send_dashboard(api_base, token, chat_id, message, &message_id,
+				   retry_seconds, connection) != TELEGRAM_ACCEPTED)
+			return -1;
+		cursor = next;
+		history->position = (size_t)(cursor - history->text);
+		remaining = strlen(cursor);
+	}
+	return 0;
+}
+
+static int is_command(const char *text, const char *command)
+{
+	size_t command_length = strlen(command);
+	if (strncmp(text, command, command_length) != 0)
+		return 0;
+	char next = text[command_length];
+	return next == '\0' || next == '@' || next == ' ' || next == '\t';
+}
+
+static void read_retry_delay(struct json_object *root, unsigned int *retry_seconds)
+{
+	struct json_object *parameters = NULL;
+	struct json_object *retry_after = NULL;
+	if (json_object_object_get_ex(root, "parameters", &parameters) &&
+	    json_object_object_get_ex(parameters, "retry_after", &retry_after) &&
+	    json_object_is_type(retry_after, json_type_int)) {
+		int64_t delay = json_object_get_int64(retry_after);
+		if (delay > 0 && delay <= UINT32_MAX)
+			*retry_seconds = (unsigned int)delay;
+	}
+}
+
+static int process_telegram_updates(const char *body, long http_status,
+				    const char *api_base, const char *token,
+				    const char *chat_id, int64_t authorized_chat_id,
+				    const char *csv_path, int64_t *offset,
+				    unsigned int *retry_seconds,
+				    telegram_connection_t *connection,
+				    const dashboard_sample_t *latest, int have_sample,
+				    live_view_t *live_view,
+				    history_delivery_t *history, double now)
+{
+	struct json_object *root = json_tokener_parse(body);
+	struct json_object *ok = NULL;
+	struct json_object *updates = NULL;
+	if (root == NULL || !json_object_is_type(root, json_type_object)) {
+		fprintf(stderr, "Telegram: risposta getUpdates non valida.\n");
+		if (root != NULL)
+			json_object_put(root);
+		return -1;
+	}
+	if (http_status != 200 ||
+	    !json_object_object_get_ex(root, "ok", &ok) ||
+	    !json_object_is_type(ok, json_type_boolean) ||
+	    !json_object_get_boolean(ok) ||
+	    !json_object_object_get_ex(root, "result", &updates) ||
+	    !json_object_is_type(updates, json_type_array)) {
+		read_retry_delay(root, retry_seconds);
+		fprintf(stderr, "Telegram: getUpdates non riuscito (HTTP %ld).\n",
+			http_status);
+		json_object_put(root);
+		return -1;
+	}
+
+	size_t update_count = json_object_array_length(updates);
+	for (size_t i = 0; i < update_count; i++) {
+		struct json_object *update = json_object_array_get_idx(updates, i);
+		struct json_object *update_id_value = NULL;
+		int update_is_object = update != NULL &&
+			json_object_is_type(update, json_type_object);
+		int has_id = update_is_object &&
+			json_object_object_get_ex(update, "update_id", &update_id_value) &&
+			json_object_is_type(update_id_value, json_type_int);
+		if (!has_id) {
+			fprintf(stderr, "Telegram: update privo di update_id valido.\n");
+			json_object_put(root);
+			return -1;
+		}
+		int64_t update_id = json_object_get_int64(update_id_value);
+		if (update_id < 0) {
+			fprintf(stderr, "Telegram: update_id negativo.\n");
+			json_object_put(root);
+			return -1;
+		}
+		if (update_id < *offset)
+			continue;
+
+		struct json_object *message = NULL;
+		struct json_object *chat = NULL;
+		struct json_object *chat_id_value = NULL;
+		struct json_object *text_value = NULL;
+		int has_message = json_object_object_get_ex(update, "message", &message) &&
+			message != NULL && json_object_is_type(message, json_type_object) &&
+			json_object_object_get_ex(message, "chat", &chat) &&
+			chat != NULL && json_object_is_type(chat, json_type_object) &&
+			json_object_object_get_ex(chat, "id", &chat_id_value) &&
+			json_object_is_type(chat_id_value, json_type_int) &&
+			json_object_object_get_ex(message, "text", &text_value) &&
+			json_object_is_type(text_value, json_type_string);
+		const char *message_text = has_message
+			? json_object_get_string(text_value) : NULL;
+		if (has_message && json_object_get_int64(chat_id_value) == authorized_chat_id &&
+		    message_text != NULL && message_text[0] == '/') {
+			char reply[DASHBOARD_SIZE];
+			dashboard_view_t requested_view = VIEW_NONE;
+			int format_status = 0;
+			int is_history = 0;
+			if (is_command(message_text, "/temperatura"))
+				requested_view = VIEW_TEMPERATURE;
+			else if (is_command(message_text, "/alimentazione"))
+				requested_view = VIEW_POWER;
+			else if (is_command(message_text, "/sistema"))
+				requested_view = VIEW_SYSTEM;
+			if (requested_view != VIEW_NONE) {
+				format_status = format_live_view(reply, sizeof(reply), requested_view,
+								 latest, have_sample);
+			} else if (is_command(message_text, "/allarmi")) {
+				is_history = 1;
+				if (history->active && history->update_id != update_id) {
+					fprintf(stderr, "Telegram: storico precedente ancora in attesa.\n");
+					json_object_put(root);
+					return -2;
+				}
+				if (!history->active) {
+					format_status = format_alarm_history(csv_path, history->text,
+									     sizeof(history->text));
+					if (format_status == 0) {
+						history->active = 1;
+						history->update_id = update_id;
+						history->position = 0;
+					}
+				}
+			} else if (is_command(message_text, "/dashboard")) {
+				if (have_sample)
+					format_status = format_dashboard(reply, sizeof(reply), latest);
+				else
+					format_status = copy_text(reply, sizeof(reply),
+								  "Campione non ancora disponibile.");
+			} else if (is_command(message_text, "/aiuto") ||
+				   is_command(message_text, "/start")) {
+				format_status = copy_text(reply, sizeof(reply), command_help);
+			} else {
+				int written = snprintf(reply, sizeof(reply),
+						       "❔ Comando non riconosciuto.\n\n%s", command_help);
+				format_status = written < 0 || (size_t)written >= sizeof(reply) ? -1 : 0;
+			}
+			if (format_status != 0) {
+				fprintf(stderr, "Telegram: impossibile preparare la risposta al comando.\n");
+				json_object_put(root);
+				return -2;
+			}
+			int64_t response_message_id = 0;
+			int send_status = 0;
+			if (is_history)
+				send_status = send_alarm_history(api_base, token, chat_id, history,
+								 retry_seconds, connection);
+			else if (send_dashboard(api_base, token, chat_id, reply,
+						&response_message_id, retry_seconds,
+						connection) != TELEGRAM_ACCEPTED)
+				send_status = -1;
+			if (send_status != 0) {
+				json_object_put(root);
+				return send_status;
+			}
+			if (is_history)
+				history->active = 0;
+			if (requested_view != VIEW_NONE) {
+				live_view->view = requested_view;
+				live_view->message_id = response_message_id;
+				live_view->pending = 0;
+				live_view->next_send = now + 2;
+			}
+		}
+		if (update_id == INT64_MAX) {
+			fprintf(stderr, "Telegram: update_id fuori intervallo.\n");
+			json_object_put(root);
+			return -1;
+		}
+		*offset = update_id + 1;
+	}
+	json_object_put(root);
+	return 0;
+}
+
+static int poll_telegram_updates(const char *api_base, const char *token,
+				const char *chat_id, int64_t authorized_chat_id,
+				const char *csv_path, int64_t *offset,
+				unsigned int *retry_seconds,
+				telegram_connection_t *connection,
+				const dashboard_sample_t *latest, int have_sample,
+				live_view_t *live_view, history_delivery_t *history,
+				double now)
+{
+	if (defer_rate_limited_request(connection, retry_seconds) != 0)
+		return -1;
+	char url[512];
+	int length = snprintf(url, sizeof(url),
+			      "%s/bot%s/getUpdates?offset=%" PRId64 "&timeout=0",
+			      api_base, token, *offset);
+	if (length < 0 || (size_t)length >= sizeof(url)) {
+		fprintf(stderr, "Telegram: token troppo lungo.\n");
+		return -1;
+	}
+	CURL *curl = curl_easy_init();
+	if (curl == NULL) {
+		fprintf(stderr, "Telegram: inizializzazione libcurl fallita.\n");
+		return -1;
+	}
+	response_t response = {0};
+	CURLcode curl_status = curl_easy_setopt(curl, CURLOPT_URL, url);
+	if (curl_status == CURLE_OK)
+		curl_status = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_response);
+	if (curl_status == CURLE_OK)
+		curl_status = curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+	if (curl_status == CURLE_OK)
+		curl_status = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 2L);
+	if (curl_status == CURLE_OK)
+		curl_status = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
+	if (curl_status == CURLE_OK)
+		curl_status = curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	if (curl_status != CURLE_OK) {
+		fprintf(stderr, "Telegram: configurazione getUpdates fallita: %s\n",
+			curl_easy_strerror(curl_status));
+		curl_easy_cleanup(curl);
+		return -1;
+	}
+	curl_status = curl_easy_perform(curl);
+	record_telegram_transport(connection, curl_status);
+	if (curl_status != CURLE_OK) {
+		fprintf(stderr, "Telegram: errore getUpdates: %s\n",
+			curl_easy_strerror(curl_status));
+		curl_easy_cleanup(curl);
+		return -1;
+	}
+	long http_status = 0;
+	curl_status = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
+	curl_easy_cleanup(curl);
+	if (curl_status != CURLE_OK) {
+		fprintf(stderr, "Telegram: impossibile leggere lo stato di getUpdates.\n");
+		return -1;
+	}
+	int result = process_telegram_updates(response.data, http_status, api_base, token,
+					      chat_id, authorized_chat_id, csv_path,
+					      offset, retry_seconds, connection, latest,
+					      have_sample, live_view, history, now);
+	if (http_status == 429 && remember_rate_limit(connection, *retry_seconds) != 0)
+		return -1;
+	return result;
+}
+
+static int format_legacy_alarm_event(char *line, const char *csv_path,
+				     char *text, size_t size)
+{
+	char *event = strstr(line, " | ");
+	char *level = event != NULL ? strstr(event + 3, " | ") : NULL;
+	char *index = level != NULL ? strstr(level + 3, " | ") : NULL;
+	char *index_end = index != NULL ? strstr(index + 3, " | ") : NULL;
+	if (event == NULL || level == NULL || index == NULL || index_end == NULL) {
+		fprintf(stderr, "Formato evento allarme precedente non valido.\n");
+		return -1;
+	}
+	*event = '\0';
+	*level = '\0';
+	index += 3;
+	*index_end = '\0';
+	event += 3;
+	if ((strcmp(event, "NUOVO") != 0 && strcmp(event, "RIENTRATO") != 0) ||
+	    index[0] != '#' || index[1] == '\0') {
+		fprintf(stderr, "Evento allarme precedente non valido.\n");
+		return -1;
+	}
+	for (const char *p = index + 1; *p != '\0'; p++) {
+		if (*p < '0' || *p > '9') {
+			fprintf(stderr, "Indice evento allarme non valido.\n");
+			return -1;
+		}
+	}
+
+	FILE *csv = fopen(csv_path, "r");
+	if (csv == NULL) {
+		perror("Apertura CSV per evento allarme");
+		return -1;
+	}
+	char *row = NULL;
+	size_t capacity = 0;
+	ssize_t length = getline(&row, &capacity, csv);
+	int status = 0;
+	int found = 0;
+	if (length < 0 ||
+	    strcmp(row, "\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n") != 0) {
+		status = -1;
+	} else {
+		length = getline(&row, &capacity, csv);
+		while (length >= 0) {
+			if (length == 0 || row[length - 1] != '\n')
+				break;
+			char *fields[CSV_FIELDS];
+			if (parse_csv_line(row, fields) != 0) {
+				status = -1;
+				break;
+			}
+			size_t index_length = strlen(index);
+			if (strcmp(fields[CSV_SOURCE], "alarm") == 0 &&
+			    strcmp(fields[CSV_TIMESTAMP], line) == 0 &&
+			    strcmp(fields[CSV_METRIC], event) == 0 &&
+			    strncmp(fields[CSV_VALUE], index, index_length) == 0 &&
+			    strncmp(fields[CSV_VALUE] + index_length, " | ", 3) == 0) {
+				status = format_alarm_entry(text, size, fields);
+				found = 1;
+				break;
+			}
+			length = getline(&row, &capacity, csv);
+		}
+	}
+	if (ferror(csv))
+		status = -1;
+	if (fclose(csv) != 0)
+		status = -1;
+	free(row);
+	if (status != 0 || !found) {
+		fprintf(stderr, "Impossibile associare l'evento precedente al CSV.\n");
+		return -1;
+	}
+	return 0;
+}
+
+static int format_current_alarm_event(char *line, char *text, size_t size)
+{
+	char *start = line + strlen("Inizio ECC800: ");
+	char *event = strstr(start, " | ");
+	char *level = event != NULL ? strstr(event + 3, " | ") : NULL;
+	char *index = level != NULL ? strstr(level + 3, " | ") : NULL;
+	char *description = index != NULL ? strstr(index + 3, " | ") : NULL;
+	if (event == NULL || level == NULL || index == NULL || description == NULL ||
+	    index[3] != '#' ||
+	    !((level - (event + 3) == 5 && strncmp(event + 3, "NUOVO", 5) == 0) ||
+	      (level - (event + 3) == 9 && strncmp(event + 3, "RIENTRATO", 9) == 0))) {
+		fprintf(stderr, "Telegram: formato evento allarme non riconosciuto; testo originale conservato.\n");
+		return copy_text(text, size, line);
+	}
+	*event = '\0';
+	*level = '\0';
+	*index = '\0';
+	*description = '\0';
+	event += 3;
+	level += 3;
+	index += 3;
+	description += 3;
+
+	char *position = NULL;
+	for (char *match = strstr(description, " | posizione "); match != NULL;
+	     match = strstr(match + 1, " | posizione "))
+		position = match;
+	const char *detection_marker = strcmp(event, "RIENTRATO") == 0 ?
+		" | Rientro rilevato: " : " | Rilevato: ";
+	char *detected = position != NULL ? strstr(position, detection_marker) : NULL;
+	char missing[] = "non disponibile";
+	char *detection_time = missing;
+	if (detected != NULL) {
+		*detected = '\0';
+		detection_time = detected + strlen(detection_marker);
+	}
+	char value[DASHBOARD_SIZE];
+	int written = snprintf(value, sizeof(value), "%s | %s | %s | ora ECC800: %s",
+			       index, level, description, start);
+	if (written < 0 || (size_t)written >= sizeof(value))
+		return -1;
+	char *fields[CSV_FIELDS] = {0};
+	fields[CSV_TIMESTAMP] = detection_time;
+	fields[CSV_METRIC] = event;
+	fields[CSV_VALUE] = value;
+	return format_alarm_entry(text, size, fields);
+}
+
+static int read_alarm_event(FILE *events, const char *csv_path, char *text, size_t size)
+{
+	if (events == NULL)
+		return 0;
+	clearerr(events);
+	char *line = NULL;
+	size_t capacity = 0;
+	ssize_t length = getline(&line, &capacity, events);
+	if (length < 0) {
+		int read_error = ferror(events);
+		free(line);
+		if (read_error) {
+			perror("Lettura log eventi allarmi");
+			return -1;
+		}
+		return 0;
+	}
+	while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'))
+		line[--length] = '\0';
+	if (length == 0 || (size_t)length >= size) {
+		free(line);
+		fprintf(stderr, "Evento allarme vuoto o troppo lungo.\n");
+		return -1;
+	}
+	int status;
+	if (strncmp(line, "Inizio ECC800: ", 15) == 0)
+		status = format_current_alarm_event(line, text, size);
+	else
+		status = format_legacy_alarm_event(line, csv_path, text, size);
+	free(line);
+	return status == 0 ? 1 : -1;
 }
 
 static int monotonic_seconds(double *seconds)
@@ -569,8 +1354,9 @@ static int monotonic_seconds(double *seconds)
 	return 0;
 }
 
-static int run_dashboard(FILE *csv, const char *api_base, const char *token,
-			 const char *chat_id)
+static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
+			 const char *api_base, const char *token,
+			 const char *chat_id, int64_t authorized_chat_id)
 {
 
 	if (validate_sensor_labels() != 0)
@@ -590,44 +1376,110 @@ static int run_dashboard(FILE *csv, const char *api_base, const char *token,
 
 	csv_reader_t reader = {0};// Struttura per leggere i campioni dal CSV.
 	dashboard_sample_t latest = {0}; // Ultimo campione letto dal CSV.
+	int have_sample = 0;
+	live_view_t live_view = {0};
+	history_delivery_t history = {0};
 	int pending = 0;
 	int64_t message_id = 0;
 	double next_send = 0;
+	char pending_alarm[DASHBOARD_SIZE] = {0};
+	int alarm_pending = 0;
+	double next_alarm_send = 0;
+	int64_t update_offset = 0;
+	double next_update_poll = 0;
+	double next_status_send = 0;
+	telegram_connection_t connection = {0};
+	const char *stop_reason = "errore della dashboard";
+	int result = -1;
 
 	while (!stopping) 
 	{
 		int updated; // Indica se ci sono nuovi campioni disponibili.
 		int read_status = read_available_samples(csv, &reader, &latest, &updated);
-		if (read_status != 0)
-			return -1;
-		if (updated)
+		if (read_status != 0) {
+			stop_reason = "errore di lettura del CSV";
+			goto finish;
+		}
+		if (updated) {
+			have_sample = 1;
 			pending = 1;
+			if (live_view.view != VIEW_NONE)
+				live_view.pending = 1;
+		}
+		if (!alarm_pending) {
+			int event_status = read_alarm_event(events, csv_path, pending_alarm,
+						    sizeof(pending_alarm));
+			if (event_status < 0) {
+				stop_reason = "errore di lettura degli eventi di allarme";
+				goto finish;
+			}
+			alarm_pending = event_status == 1;
+		}
 
 		double now;
 		if (monotonic_seconds(&now) != 0) {
 			perror("Orologio monotono");
-			return -1;
+			stop_reason = "errore dell'orologio monotono";
+			goto finish;
+		}
+		if (now >= next_status_send &&
+		    (!connection.announced ||
+		     (connection.outage_pending && connection.connected > 0))) {
+			char status_text[1024];
+			if (!connection.announced && connection.outage_pending)
+				snprintf(status_text, sizeof(status_text),
+					 "🟢 Connessione Telegram riuscita. Tentativo precedente non riuscito: %s.\n\n%s",
+					 connection.failure_reason, command_help);
+			else if (!connection.announced)
+				snprintf(status_text, sizeof(status_text),
+					 "🟢 Connessione Telegram riuscita.\n\n%s", command_help);
+			else
+				snprintf(status_text, sizeof(status_text),
+					 "⚠️ Comunicazione Telegram interrotta: %s. Comunicazione ripristinata.",
+					 connection.failure_reason);
+			int64_t status_message_id = 0;
+			unsigned int retry_seconds = 5;
+			telegram_result_t status_result = send_dashboard(
+				api_base, token, chat_id, status_text, &status_message_id,
+				&retry_seconds, &connection);
+			if (monotonic_seconds(&now) != 0) {
+				perror("Orologio monotono");
+				stop_reason = "errore dell'orologio monotono";
+				goto finish;
+			}
+			if (status_result == TELEGRAM_ACCEPTED) {
+				if (!connection.announced)
+					fprintf(stderr, "Connessione Telegram riuscita.\n");
+				connection.announced = 1;
+				connection.outage_pending = 0;
+				next_status_send = now + 1;
+			} else {
+				next_status_send = now + retry_seconds;
+			}
 		}
 		if (pending && now >= next_send) {
 			char text[DASHBOARD_SIZE];
 			int format_status = format_dashboard(text, sizeof(text), &latest);
 			if (format_status != 0) {
 				fprintf(stderr, "Dashboard troppo grande.\n");
-				return -1;
+				stop_reason = "dashboard troppo grande";
+				goto finish;
 			}
 			unsigned int retry_seconds = 5;
 			int was_new = message_id == 0;
 			telegram_result_t result = send_dashboard(api_base, token, chat_id, text,
-								 &message_id, &retry_seconds);
+								 &message_id, &retry_seconds,
+								 &connection);
 			if (monotonic_seconds(&now) != 0) {
 				perror("Orologio monotono");
-				return -1;
+				stop_reason = "errore dell'orologio monotono";
+				goto finish;
 			}
 			if (result == TELEGRAM_ACCEPTED) {
 				if (was_new)
 					fprintf(stderr, "Dashboard Telegram creata.\n");
 				pending = 0;
-				next_send = now + 1;
+				next_send = now + (live_view.view != VIEW_NONE ? 2 : 1);
 			} else if (result == TELEGRAM_MESSAGE_NOT_FOUND) {
 				fprintf(stderr, "Telegram: messaggio non trovato; ne verra creato uno nuovo.\n");
 				message_id = 0;
@@ -636,10 +1488,107 @@ static int run_dashboard(FILE *csv, const char *api_base, const char *token,
 				next_send = now + retry_seconds;
 			}
 		}
+		if (live_view.pending && now >= live_view.next_send) {
+			char text[DASHBOARD_SIZE];
+			if (format_live_view(text, sizeof(text), live_view.view,
+					     &latest, have_sample) != 0) {
+				fprintf(stderr, "Telegram: impossibile formattare la vista.\n");
+				stop_reason = "errore della vista dashboard";
+				goto finish;
+			}
+			unsigned int retry_seconds = 5;
+			telegram_result_t send_result = send_dashboard(
+				api_base, token, chat_id, text, &live_view.message_id,
+				&retry_seconds, &connection);
+			if (monotonic_seconds(&now) != 0) {
+				perror("Orologio monotono");
+				stop_reason = "errore dell'orologio monotono";
+				goto finish;
+			}
+			if (send_result == TELEGRAM_ACCEPTED) {
+				live_view.pending = 0;
+				live_view.next_send = now + 2;
+			} else if (send_result == TELEGRAM_MESSAGE_NOT_FOUND) {
+				live_view.message_id = 0;
+				live_view.next_send = now + 1;
+			} else {
+				live_view.next_send = now + retry_seconds;
+			}
+		}
+		if (alarm_pending && now >= next_alarm_send) {
+			int64_t alarm_message_id = 0;
+			unsigned int retry_seconds = 5;
+			telegram_result_t result = send_dashboard(
+				api_base, token, chat_id, pending_alarm,
+				&alarm_message_id, &retry_seconds, &connection);
+			if (monotonic_seconds(&now) != 0) {
+				perror("Orologio monotono");
+				stop_reason = "errore dell'orologio monotono";
+				goto finish;
+			}
+			if (result == TELEGRAM_ACCEPTED) {
+				alarm_pending = 0;
+				next_alarm_send = now + 1;
+			} else {
+				next_alarm_send = now + retry_seconds;
+			}
+		}
+		if (now >= next_update_poll) {
+			unsigned int retry_seconds = 5;
+			int update_status = poll_telegram_updates(
+				api_base, token, chat_id, authorized_chat_id,
+				csv_path, &update_offset, &retry_seconds, &connection,
+				&latest, have_sample, &live_view, &history, now);
+			if (update_status == -2) {
+				stop_reason = "errore nella risposta a un comando";
+				goto finish;
+			}
+			if (monotonic_seconds(&now) != 0) {
+				perror("Orologio monotono");
+				stop_reason = "errore dell'orologio monotono";
+				goto finish;
+			}
+			next_update_poll = now + (update_status == 0 ? 1 : retry_seconds);
+		}
 		struct timespec pause = {.tv_sec = 1};
 		nanosleep(&pause, NULL);
 	}
-	return 0;
+	result = 0;
+	stop_reason = stopping == SIGINT ? "interruzione dell'utente (SIGINT)" :
+		stopping == SIGTERM ? "richiesta di arresto (SIGTERM)" : "arresto richiesto";
+
+finish:
+	fprintf(stderr, "Dashboard Telegram disconnessa: %s.\n", stop_reason);
+	if (connection.announced) {
+		char text[384];
+		if (connection.outage_pending)
+			snprintf(text, sizeof(text),
+				 "🔌 Dashboard Telegram disconnessa: %s. Interruzione precedente: %s.",
+				 stop_reason, connection.failure_reason);
+		else
+			snprintf(text, sizeof(text), "🔌 Dashboard Telegram disconnessa: %s.",
+				 stop_reason);
+		int64_t status_message_id = 0;
+		unsigned int retry_seconds = 5;
+		telegram_result_t status_result = send_dashboard(
+			api_base, token, chat_id, text, &status_message_id,
+			&retry_seconds, &connection);
+		if (status_result != TELEGRAM_ACCEPTED)
+			fprintf(stderr, "Telegram: impossibile inviare l'avviso di disconnessione.\n");
+	}
+	return result;
+}
+
+static int make_alarm_events_path(const char *csv_path, char *path, size_t size)
+{
+	size_t length = strlen(csv_path);
+	int written;
+	if (length >= 4 && strcmp(csv_path + length - 4, ".csv") == 0)
+		written = snprintf(path, size, "%.*s.alarms.log", (int)(length - 4),
+				   csv_path);
+	else
+		written = snprintf(path, size, "%s.alarms.log", csv_path);
+	return written < 0 || (size_t)written >= size ? -1 : 0;
 }
 
 int main(int argc, char **argv)
@@ -673,6 +1622,18 @@ int main(int argc, char **argv)
 		perror("Apertura CSV");
 		return EXIT_FAILURE;
 	}
+	char events_path[4096];
+	if (make_alarm_events_path(argv[1], events_path, sizeof(events_path)) != 0) {
+		fprintf(stderr, "Percorso log eventi allarmi troppo lungo.\n");
+		fclose(csv);
+		return EXIT_FAILURE;
+	}
+	FILE *events = fopen(events_path, "r");
+	if (events == NULL) {
+		perror("Apertura log eventi allarmi");
+		fclose(csv);
+		return EXIT_FAILURE;
+	}
 	//Installa gestori per i segnali di interruzione e terminazione
 	struct sigaction action = {0};
 	action.sa_handler = handle_stop_signal; //Abbina la funzione da chiamare ai segnali di interruzione e terminazione
@@ -683,17 +1644,24 @@ int main(int argc, char **argv)
 	}
 	if (signal_status != 0) {
 		perror("Installazione gestori segnali");
+		fclose(events);
 		fclose(csv);
 		return EXIT_FAILURE;
 	}
 	CURLcode curl_status = curl_global_init(CURL_GLOBAL_DEFAULT); // Inizializza libcurl per telegram
 	if (curl_status != CURLE_OK) {
 		fprintf(stderr, "Inizializzazione globale libcurl fallita.\n");
+		fclose(events);
 		fclose(csv);
 		return EXIT_FAILURE;
 	}
-	int result = run_dashboard(csv, "https://api.telegram.org", token, chat_id);
+	int result = run_dashboard(csv, events, argv[1], "https://api.telegram.org",
+				   token, chat_id, (int64_t)chat_number);
 	curl_global_cleanup();
+	if (fclose(events) != 0) {
+		perror("Chiusura log eventi allarmi");
+		return EXIT_FAILURE;
+	}
 	if (fclose(csv) != 0) {
 		perror("Chiusura CSV");
 		return EXIT_FAILURE;

@@ -15,6 +15,13 @@
 
 #define DEFAULT_HOST "172.29.2.30"
 #define PATH_SIZE 4096
+#define ALARM_POLL_SECONDS 3
+
+typedef struct {
+	size_t critical;
+	size_t major;
+	size_t minor;
+} alarm_counts_t;
 
 static volatile sig_atomic_t stopping;
 
@@ -91,6 +98,100 @@ static int write_csv_row(FILE *file, const char *timestamp, const char *source,
 	}
 
 	return fputc('\n', file) == EOF ? -1 : 0;
+}
+
+static const char *alarm_level_name(int level)
+{
+	return level == 1 ? "Critical" : level == 2 ? "Major" :
+		level == 3 ? "Minor" : "Warning";
+}
+
+static int write_alarm_event(FILE *file, const char *timestamp, const char *event,
+			     const active_alarm_t *alarm)
+{
+	const char *start = alarm->time[0] != '\0' ? alarm->time : "non disponibile";
+	int written;
+	if (strcmp(event, "RIENTRATO") == 0)
+		written = fprintf(file, "Inizio ECC800: %s | %s | %s | #%lu | %s | posizione %lu | Rientro rilevato: %s\n",
+				  start, event, alarm_level_name(alarm->level), alarm->index,
+				  alarm->text, alarm->position, timestamp);
+	else
+		written = fprintf(file, "Inizio ECC800: %s | %s | %s | #%lu | %s | posizione %lu\n",
+				  start, event, alarm_level_name(alarm->level), alarm->index,
+				  alarm->text, alarm->position);
+	if (written < 0 || fflush(file) != 0)
+		return -1;
+	return 0;
+}
+
+static int write_alarm_history_row(FILE *csv, const char *timestamp,
+				   const char *event, const active_alarm_t *alarm)
+{
+	char description[SNMP_ALARM_TEXT_SIZE + SNMP_ALARM_TIME_SIZE + 128];
+	const char *start = alarm->time[0] != '\0' ? alarm->time : "non disponibile";
+	int is_new = strcmp(event, "NUOVO") == 0;
+	int length = snprintf(description, sizeof(description),
+			      "#%lu | %s | %s | posizione %lu | ora ECC800: %s",
+			      alarm->index, alarm_level_name(alarm->level), alarm->text,
+			      alarm->position, start);
+	if (length < 0 || (size_t)length >= sizeof(description))
+		return -1;
+	const char *event_timestamp = is_new ? start : timestamp;
+	return write_csv_row(csv, event_timestamp, "alarm", event, description, "", "");
+}
+
+static int find_alarm_index(const active_alarm_t *alarms, size_t count,
+			    unsigned long index)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (alarms[i].index == index)
+			return (int)i;
+	}
+	return -1;
+}
+
+static int record_alarm_changes(FILE *csv, FILE *events, daemon_log_t *log,
+				const char *timestamp,
+				const active_alarm_t *previous, size_t previous_count,
+				const active_alarm_t *current, size_t current_count)
+{
+	for (size_t i = 0; i < current_count; i++) {
+		if (find_alarm_index(previous, previous_count, current[i].index) >= 0)
+			continue;
+		if (write_alarm_history_row(csv, timestamp, "NUOVO", &current[i]) != 0 ||
+		    (events != NULL &&
+		     write_alarm_event(events, timestamp, "NUOVO", &current[i]) != 0))
+			return -1;
+		if (daemon_log_write(log, "NUOVO ALLARME #%lu: %s (livello %d)",
+				     current[i].index, current[i].text, current[i].level) != 0)
+			return -1;
+	}
+	for (size_t i = 0; i < previous_count; i++) {
+		if (find_alarm_index(current, current_count, previous[i].index) >= 0)
+			continue;
+		if (write_alarm_history_row(csv, timestamp, "RIENTRATO", &previous[i]) != 0 ||
+		    (events != NULL &&
+		     write_alarm_event(events, timestamp, "RIENTRATO", &previous[i]) != 0))
+			return -1;
+		if (daemon_log_write(log, "ALLARME RIENTRATO #%lu: %s",
+				     previous[i].index, previous[i].text) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static alarm_counts_t count_alarm_levels(const active_alarm_t *alarms, size_t count)
+{
+	alarm_counts_t counts = {0};
+	for (size_t i = 0; i < count; i++) {
+		if (alarms[i].level == 1)
+			counts.critical++;
+		else if (alarms[i].level == 2)
+			counts.major++;
+		else if (alarms[i].level == 3)
+			counts.minor++;
+	}
+	return counts;
 }
 
 /**
@@ -212,6 +313,7 @@ static int advance_deadline(struct timespec *deadline, unsigned int interval,
 static int write_cycle_results(FILE *csv, daemon_log_t *log, const char *timestamp,
 			       double cpu_percent, double io_mbps,
 			       const fusion_module_metrics_t *metrics,
+			       const alarm_counts_t *alarms,
 			       int snmp_status)
 {
 	char number[64];
@@ -245,6 +347,18 @@ static int write_cycle_results(FILE *csv, daemon_log_t *log, const char *timesta
 				  metric->unit, metric->error) != 0)
 			return -1;
 	}
+	snprintf(number, sizeof(number), "%zu", alarms->critical);
+	if (write_csv_row(csv, timestamp, "system", "alarms_critical",
+			  number, "count", "") != 0)
+		return -1;
+	snprintf(number, sizeof(number), "%zu", alarms->major);
+	if (write_csv_row(csv, timestamp, "system", "alarms_major",
+			  number, "count", "") != 0)
+		return -1;
+	snprintf(number, sizeof(number), "%zu", alarms->minor);
+	if (write_csv_row(csv, timestamp, "system", "alarms_minor",
+			  number, "count", "") != 0)
+		return -1;
 
 	return fflush(csv) == 0 ? 0 : -1;
 }
@@ -258,12 +372,16 @@ static int write_cycle_results(FILE *csv, daemon_log_t *log, const char *timesta
  * @param duration Durata in secondi, oppure 0 per una raccolta senza limite.
  * @return EXIT_SUCCESS all'arresto normale, EXIT_FAILURE in caso di errore.
  */
-static int run_monitor(FILE *csv, const char *csv_path, daemon_log_t *log,
+static int run_monitor(FILE *csv, FILE *events, const char *csv_path, daemon_log_t *log,
 		       unsigned int interval, unsigned int duration)
 {
 	cpu_times_t previous_cpu, current_cpu;
 	io_stats_t previous_io, current_io;
 	struct timespec previous_time, current_time, deadline, finish;
+	active_alarm_t active_alarms[SNMP_MAX_ACTIVE_ALARMS] = {0};
+	size_t active_alarm_count = 0;
+	struct timespec last_alarm_poll = {0};
+	int alarm_poll_initialized = 0;
 
 	// Lettura iniziale delle metriche di sistema e del tempo corrente
 	if (read_system_counters(&previous_cpu, &previous_io, &previous_time) != 0) {
@@ -339,8 +457,44 @@ static int run_monitor(FILE *csv, const char *csv_path, daemon_log_t *log,
 
 		fusion_module_metrics_t metrics;
 		int snmp_status = snmp_client_read_metrics(&metrics);
+		int poll_alarms = !alarm_poll_initialized ||
+			seconds_between(&last_alarm_poll, &current_time) >= ALARM_POLL_SECONDS;
+		if (poll_alarms) {
+			active_alarm_t updated_alarms[SNMP_MAX_ACTIVE_ALARMS] = {0};
+			size_t updated_count = 0;
+			char alarm_error[SNMP_METRIC_ERROR_SIZE];
+			int alarm_status = snmp_client_read_alarms(
+				updated_alarms, SNMP_MAX_ACTIVE_ALARMS, &updated_count,
+				alarm_error, sizeof(alarm_error));
+			if (alarm_status == 0) {
+				if (record_alarm_changes(csv, events, log, timestamp, active_alarms,
+							 active_alarm_count, updated_alarms,
+							 updated_count) != 0) {
+					exit_status = report_error(
+						log, "Errore scrittura log eventi allarme.",
+						"ERRORE: scrittura log eventi allarme");
+					break;
+				}
+				memcpy(active_alarms, updated_alarms,
+				       updated_count * sizeof(active_alarms[0]));
+				active_alarm_count = updated_count;
+			} else if (daemon_log_write(log, "ERRORE SNMP allarmi: %s",
+						    alarm_error) != 0) {
+				exit_status = report_error(log, "Errore scrittura log.",
+							   "ERRORE scrittura log lettura allarmi");
+				break;
+			}
+			if (clock_gettime(CLOCK_MONOTONIC, &last_alarm_poll) != 0) {
+				perror("clock_gettime");
+				exit_status = EXIT_FAILURE;
+				break;
+			}
+			alarm_poll_initialized = 1;
+		}
+		alarm_counts_t alarm_counts = count_alarm_levels(active_alarms,
+								 active_alarm_count);
 		if (write_cycle_results(csv, log, timestamp, cpu_percent, io_mbps,
-					&metrics, snmp_status) != 0) {
+					&metrics, &alarm_counts, snmp_status) != 0) {
 			perror("Scrittura CSV o log");
 			exit_status = EXIT_FAILURE;
 			break;
@@ -412,7 +566,34 @@ static int run_monitor_with_snmp(FILE *csv, const char *csv_path, daemon_log_t *
 				    "ERRORE: inizializzazione SNMP fallita (vedi stderr)");
 	}
 
-	int exit_status = run_monitor(csv, csv_path, log, interval, duration);
+	char events_path[PATH_SIZE];
+	size_t csv_length = strlen(csv_path);
+	int event_path_length;
+	if (csv_length >= 4 && strcmp(csv_path + csv_length - 4, ".csv") == 0) {
+		event_path_length = snprintf(events_path, sizeof(events_path), "%.*s.alarms.log",
+					     (int)(csv_length - 4), csv_path);
+	} else {
+		event_path_length = snprintf(events_path, sizeof(events_path),
+					     "%s.alarms.log", csv_path);
+	}
+	if (event_path_length < 0 || (size_t)event_path_length >= sizeof(events_path)) {
+		snmp_client_close();
+		return report_error(log, "Percorso log allarmi troppo lungo.",
+				    "ERRORE: percorso log allarmi troppo lungo");
+	}
+	FILE *events = fopen(events_path, "wx");
+	if (events == NULL) {
+		perror(events_path);
+		snmp_client_close();
+		return report_error(log, NULL, "ERRORE: apertura log eventi allarmi");
+	}
+	printf("Eventi allarmi: %s\n", events_path);
+	fflush(stdout);
+	int exit_status = run_monitor(csv, events, csv_path, log, interval, duration);
+	if (fclose(events) != 0) {
+		perror("Chiusura log eventi allarmi");
+		exit_status = EXIT_FAILURE;
+	}
 	snmp_client_close();
 	return exit_status;
 }

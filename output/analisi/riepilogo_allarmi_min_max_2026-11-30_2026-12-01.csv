@@ -1,0 +1,36 @@
+﻿tipo,metrica,origine,unita,minimo,ora_minimo_locale,occorrenze_minimo,massimo,ora_massimo_locale,occorrenze_massimo,campioni_validi,campioni_errore,indice_allarme,gravita,descrizione,posizione,ora_inizio_ecc800,ora_campione_rilevamento_locale,ora_rientro_rilevato_locale,note
+NOTA,,,,,2026-11-30 17:23:23.277,,,2026-12-01 08:15:14.277,,,,,,Periodo effettivo dei campioni nel CSV,,,,,Gli orari locali sono quelli dei campioni del computer.
+NOTA,,,,,,,,,,,,,,Allarmi gia attivi al primo campione,,,,,Critical: 0; Major: 2; Minor: 1. Il CSV non identifica questi allarmi iniziali.
+NOTA,,,,,,,,,,,,,,Differenza tra gli orari,,,,,Le ore ECC800 risultano circa 6 ore e 58 minuti avanti rispetto ai campioni locali associati; verificare orologio e fuso orario.
+NOTA,,,,,,,,,,,,,,Minimi e massimi,,,,,Per valori ripetuti sono riportate la prima occorrenza e il numero totale di occorrenze.
+NOTA,,,,,,,,,,,,,,Primo campione parziale,,,,,Nel primo campione manca la riga CPU; le altre metriche sono presenti.
+ALLARME,,,,,,,,,,,,46203,Major,NTC2 High temperature,0,2026-12-01 05:55:12,2026-11-30 22:56:41.277,2026-11-30 22:58:05.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46204,Major,NTC2 High temperature,0,2026-12-01 06:30:00,2026-11-30 23:31:29.277,2026-11-30 23:32:33.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46205,Major,NTC2 High temperature,0,2026-12-01 07:00:22,2026-12-01 00:01:49.277,2026-12-01 00:04:45.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46206,Major,NTC2 High temperature,0,2026-12-01 08:10:46,2026-12-01 01:12:13.277,2026-12-01 01:13:45.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46207,Major,NTC2 High temperature,0,2026-12-01 10:12:42,2026-12-01 03:14:09.277,2026-12-01 03:15:53.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46208,Major,NTC2 High temperature,0,2026-12-01 11:22:31,2026-12-01 04:23:57.277,2026-12-01 04:25:21.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46209,Major,NTC2 High temperature,0,2026-12-01 11:55:22,2026-12-01 04:56:49.277,2026-12-01 04:58:37.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46210,Major,NTC2 High temperature,0,2026-12-01 13:38:16,2026-12-01 06:39:45.277,2026-12-01 06:40:49.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46211,Major,NTC2 High temperature,0,2026-12-01 14:13:01,2026-12-01 07:14:29.277,2026-12-01 07:15:45.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+ALLARME,,,,,,,,,,,,46212,Major,NTC2 High temperature,0,2026-12-01 14:47:17,2026-12-01 07:48:45.278,2026-12-01 07:49:49.277,Ora locale di apertura dedotta dal campione immediatamente successivo.
+METRICA,I/O dischi,io_throughput,MB/s,0.000000,2026-11-30 17:23:23.277,40279,140.548088,2026-11-30 18:41:28.277,1,53512,0,,,,,,,,
+METRICA,Mandata aria 4121,HUAWEI-ECC-MIB::hwNetCol5000A010AverageSupplyAirTemperature.4121,C,16.600000,2026-11-30 23:38:23.277,22,27.800000,2026-12-01 07:50:22.277,11,53512,0,,,,,,,,
+METRICA,Mandata aria 4122,HUAWEI-ECC-MIB::hwNetCol5000A010AverageSupplyAirTemperature.4122,C,13.200000,2026-11-30 23:34:55.277,11,31.500000,2026-12-01 07:50:13.277,11,53512,0,,,,,,,,
+METRICA,Ritorno aria 4121,HUAWEI-ECC-MIB::hwNetCol5000A010AverageReturnAirTemperature.4121,C,25.300000,2026-11-30 23:41:31.277,32,33.100000,2026-12-01 00:04:29.277,45,53512,0,,,,,,,,
+METRICA,Ritorno aria 4122,HUAWEI-ECC-MIB::hwNetCol5000A010AverageReturnAirTemperature.4122,C,26.800000,2026-11-30 19:52:23.277,740,33.900000,2026-12-01 00:05:27.277,33,53512,0,,,,,,,,
+METRICA,Corridoio freddo 4121,HUAWEI-ECC-MIB::hwNetCol5000A010AverageColdAisleTemperature.4121,C,18.200000,2026-11-30 23:39:07.277,55,24.700000,2026-12-01 06:07:54.277,22,53512,0,,,,,,,,
+METRICA,Corridoio freddo 4122,HUAWEI-ECC-MIB::hwNetCol5000A010AverageColdAisleTemperature.4122,C,20.600000,2026-11-30 23:41:11.277,11,25.900000,2026-12-01 03:52:12.277,55,53512,0,,,,,,,,
+METRICA,Potenza PSU 4121,HUAWEI-ECC-MIB::hwNetCol5000A010PsuInputPower.4121,W,30.000000,2026-11-30 17:23:23.277,52666,31.000000,2026-11-30 18:09:33.277,846,53512,0,,,,,,,,
+METRICA,Potenza PSU 4122,HUAWEI-ECC-MIB::hwNetCol5000A010PsuInputPower.4122,W,34.000000,2026-11-30 17:26:12.278,22791,242.000000,2026-11-30 21:54:41.277,22,53512,0,,,,,,,,
+METRICA,Sensore ambiente 4123,HUAWEI-ECC-MIB::hwTempHumTempSensor.4123,C,32.400000,2026-11-30 19:39:15.277,156,40.400000,2026-12-01 00:02:51.277,79,53512,0,,,,,,,,
+METRICA,Sensore ambiente 4124,HUAWEI-ECC-MIB::hwTempHumTempSensor.4124,C,17.500000,2026-11-30 23:38:25.277,46,27.500000,2026-12-01 00:03:21.277,39,53512,0,,,,,,,,
+METRICA,Potenza UPS 4118,HUAWEI-ECC-MIB::hwUPS2000GAOutputActivePower.4118,kW,0.900000,2026-11-30 17:35:43.277,2335,1.100000,2026-11-30 17:27:31.277,4247,53512,0,,,,,,,,
+METRICA,Potenza UPS 4119,HUAWEI-ECC-MIB::hwUPS2000GAOutputActivePower.4119,kW,0.900000,2026-11-30 17:32:37.277,959,1.100000,2026-11-30 17:23:48.277,4871,53512,0,,,,,,,,
+METRICA,Carico UPS 4118,HUAWEI-ECC-MIB::hwUPS2000GALoadRatio.4118,%,10.600000,2026-11-30 21:17:40.277,18,12.300000,2026-12-01 01:12:40.277,18,53512,0,,,,,,,,
+METRICA,Carico UPS 4119,HUAWEI-ECC-MIB::hwUPS2000GALoadRatio.4119,%,10.800000,2026-12-01 00:44:11.277,109,12.100000,2026-11-30 23:31:17.277,36,53512,0,,,,,,,,
+METRICA,Potenza uscita DC 111,HUAWEI-ECC-MIB::hwPowerModuleDcOutputPower.111,raw/10,45.900000,2026-11-30 17:26:37.277,318,47.700000,2026-11-30 17:25:22.277,2231,53512,0,,,,,,,,
+METRICA,Allarmi Critical attivi,alarms_critical,count,0,2026-11-30 17:23:23.277,53512,0,2026-11-30 17:23:23.277,53512,53512,0,,,,,,,,
+METRICA,Allarmi Major attivi,alarms_major,count,2,2026-11-30 17:23:23.277,52596,3,2026-11-30 22:56:41.277,916,53512,0,,,,,,,,
+METRICA,Allarmi Minor attivi,alarms_minor,count,1,2026-11-30 17:23:23.277,53512,1,2026-11-30 17:23:23.277,53512,53512,0,,,,,,,,
+METRICA,CPU,cpu_usage,%,0.000000,2026-11-30 17:24:03.277,1778,69.172932,2026-12-01 08:15:07.277,1,53511,0,,,,,,,,

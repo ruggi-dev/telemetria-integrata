@@ -18,6 +18,8 @@
 
 static void write_sample(FILE *file, const char *timestamp, int unavailable)
 {
+	CHECK(fprintf(file, "\"%s\",\"alarm\",\"NUOVO\",\"#46136 | Critical | Test alarm | ora ECC800: 2026-01-01 01:02:03\",\"\",\"\"\n",
+		      timestamp) > 0);
 	CHECK(fprintf(file, "\"%s\",\"system\",\"cpu_usage\",\"30.500000\",\"%%\",\"\"\n",
 		      timestamp) > 0);
 	CHECK(fprintf(file, "\"%s\",\"system\",\"io_throughput\",\"0.125000\",\"MB/s\",\"\"\n",
@@ -30,6 +32,12 @@ static void write_sample(FILE *file, const char *timestamp, int unavailable)
 		CHECK(fprintf(file, "\"%s\",\"snmp\",\"%s\",\"%s\",\"%s\",\"%s\"\n",
 			      timestamp, sensor_oids[i], value, unit, error) > 0);
 	}
+	CHECK(fprintf(file, "\"%s\",\"system\",\"alarms_critical\",\"1\",\"count\",\"\"\n",
+		      timestamp) > 0);
+	CHECK(fprintf(file, "\"%s\",\"system\",\"alarms_major\",\"2\",\"count\",\"\"\n",
+		      timestamp) > 0);
+	CHECK(fprintf(file, "\"%s\",\"system\",\"alarms_minor\",\"3\",\"count\",\"\"\n",
+		      timestamp) > 0);
 }
 
 static void test_csv_escaping(void)
@@ -67,6 +75,10 @@ static void test_latest_sample_and_partial_row(void)
 	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++)
 		CHECK(fprintf(file, "\"third\",\"snmp\",\"%s\",\"2\",\"C\",\"\"\n",
 			      sensor_oids[i]) > 0);
+	CHECK(fputs("\"third\",\"system\",\"alarms_critical\",\"0\",\"count\",\"\"\n"
+		    "\"third\",\"system\",\"alarms_major\",\"0\",\"count\",\"\"\n"
+		    "\"third\",\"system\",\"alarms_minor\",\"0\",\"count\",\"\"\n",
+		    file) != EOF);
 	CHECK(fflush(file) == 0);
 	CHECK(fseeko(file, partial_position, SEEK_SET) == 0);
 	CHECK(read_available_samples(file, &reader, &latest, &updated) == 0);
@@ -82,8 +94,10 @@ static void test_incomplete_sample(void)
 {
 	csv_reader_t reader = {0};
 	dashboard_sample_t sample;
+	char alarm[] = "\"one\",\"alarm\",\"NUOVO\",\"#46136 | Major | Test alarm\",\"\",\"\"\n";
 	char cpu[] = "\"one\",\"system\",\"cpu_usage\",\"1\",\"%\",\"\"\n";
 	char next_cpu[] = "\"two\",\"system\",\"cpu_usage\",\"2\",\"%\",\"\"\n";
+	CHECK(read_csv_row(&reader, alarm, &sample) == 0);
 	CHECK(read_csv_row(&reader, cpu, &sample) == 0);
 	CHECK(read_csv_row(&reader, next_cpu, &sample) == -1);
 }
@@ -124,9 +138,10 @@ static void test_dashboard_format(void)
 	CHECK(strstr(text, "Mandata aria 4121: 12.30 °C") != NULL);
 	CHECK(strstr(text, "Mandata aria 4122: non disponibile") != NULL);
 	CHECK(strstr(text, "Potenza uscita DC 111: 12.30 raw/10") != NULL);
-	char *temperatures = strstr(text, "\nTEMPERATURE\n");
+	CHECK(strstr(text, "ALLARMI ATTIVI\n🔴 Critical: 1\n🟠 Major: 2\n🟡 Minor: 3") != NULL);
+	char *temperatures = strstr(text, "🌡 TEMPERATURE\n");
 	char *environment = strstr(text, "Sensore ambiente 4124:");
-	char *power = strstr(text, "\nALIMENTAZIONE\n");
+	char *power = strstr(text, "⚡ ALIMENTAZIONE\n");
 	char *psu = strstr(text, "Potenza PSU 4121:");
 	char *ups = strstr(text, "Potenza UPS 4118:");
 	CHECK(temperatures != NULL && environment != NULL && power != NULL);
@@ -135,6 +150,24 @@ static void test_dashboard_format(void)
 	CHECK(power < psu && psu < ups);
 	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++)
 		CHECK(strstr(text, sensor_labels[i]) != NULL);
+	sample.values[FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT + ALARM_CRITICAL].available = 0;
+	CHECK(format_dashboard(text, sizeof(text), &sample) == 0);
+	CHECK(strstr(text, "🔴 Critical: non disponibile") != NULL);
+	CHECK(format_live_view(text, sizeof(text), VIEW_TEMPERATURE, &sample, 1) == 0);
+	CHECK(strstr(text, "Campione: 2026-01-02 03:04:05.123") != NULL);
+	CHECK(strstr(text, "Mandata aria 4122: non disponibile") != NULL);
+	CHECK(strstr(text, "Sensore ambiente 4124:") != NULL);
+	CHECK(strstr(text, "Potenza PSU") == NULL);
+	CHECK(format_live_view(text, sizeof(text), VIEW_POWER, &sample, 1) == 0);
+	CHECK(strstr(text, "Potenza PSU 4121:") != NULL);
+	CHECK(strstr(text, "Potenza UPS 4118:") != NULL);
+	CHECK(strstr(text, "Mandata aria") == NULL);
+	CHECK(format_live_view(text, sizeof(text), VIEW_SYSTEM, &sample, 1) == 0);
+	CHECK(strstr(text, "CPU: 30.50 %") != NULL);
+	CHECK(strstr(text, "I/O dischi: 0.12 MB/s") != NULL);
+	CHECK(strstr(text, "Mandata aria") == NULL);
+	CHECK(format_live_view(text, sizeof(text), VIEW_TEMPERATURE, &sample, 0) == 0);
+	CHECK(strstr(text, "Campione non ancora disponibile") != NULL);
 	char short_text[16];
 	CHECK(format_dashboard(short_text, sizeof(short_text), &sample) == -1);
 	CHECK(fclose(file) == 0);
@@ -162,38 +195,333 @@ static void test_api_response(void)
 	CHECK(message_id == 0);
 }
 
+static void test_alarm_presentation(void)
+{
+	char timestamp[] = "2026-11-30 16:00:00";
+	char event[] = "NUOVO";
+	char value[] = "#7 | Critical | A | B <test> & \"quoted\" | posizione 2 | ora ECC800: 2026-11-25 17:51:15";
+	char *fields[CSV_FIELDS] = {0};
+	fields[CSV_TIMESTAMP] = timestamp;
+	fields[CSV_METRIC] = event;
+	fields[CSV_VALUE] = value;
+	char text[DASHBOARD_SIZE];
+	CHECK(format_alarm_entry(text, sizeof(text), fields) == 0);
+	CHECK(strstr(text, "🔴 NUOVO · Critical · #7\nA | B <test> & \"quoted\"") != NULL);
+	CHECK(strstr(text, "Inizio ECC800: 2026-11-25 17:51:15\nPosizione: 2") != NULL);
+	char short_text[16];
+	CHECK(format_alarm_entry(short_text, sizeof(short_text), fields) == -1);
+	char unknown[] = "#8 | Altro | evento";
+	fields[CSV_VALUE] = unknown;
+	CHECK(format_alarm_entry(text, sizeof(text), fields) == 0);
+	CHECK(strstr(text, "⚪ NUOVO · Altro · #8") != NULL);
+	CHECK(strstr(text, "Inizio ECC800: non disponibile\nRilevato: 2026-11-30 16:00:00") != NULL);
+}
+
+static void serve_test_request(int listener, int editing, const char *expected_text);
+static int open_test_listener(struct sockaddr_in *address);
+
+static void test_legacy_alarm_notifications(void)
+{
+	char csv_path[] = "/tmp/alarm-legacy-test-XXXXXX";
+	int csv_fd = mkstemp(csv_path);
+	CHECK(csv_fd >= 0);
+	FILE *csv = fdopen(csv_fd, "w");
+	FILE *events = tmpfile();
+	CHECK(csv != NULL && events != NULL);
+	CHECK(fputs("\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n"
+		    "\"2026-11-30 16:06:09.357\",\"alarm\",\"NUOVO\","
+		    "\"#46136 | Minor | Abnormal bypass voltage(ID:0010-1) | posizione 0 | ora ECC800: 2026-11-25 17:51:15\",\"\",\"\"\n"
+		    "\"2026-11-30 16:06:09.357\",\"alarm\",\"NUOVO\","
+		    "\"#46160 | Major | Illegal open door | posizione 1 | ora ECC800: 2026-11-25 23:21:09\",\"\",\"\"\n"
+		    "\"2026-11-30 16:06:09.357\",\"alarm\",\"NUOVO\","
+		    "\"#46166 | Major | Door open time-out | posizione 1 | ora ECC800: 2026-11-26 15:43:14\",\"\",\"\"\n",
+		    csv) != EOF);
+	CHECK(fflush(csv) == 0);
+	CHECK(fputs("2026-11-30 16:06:09.357 | NUOVO | Minor | #46136 | Abnormal bypass voltage(ID:0010-1) | posizione 0\n"
+		    "2026-11-30 16:06:09.357 | NUOVO | Major | #46160 | Illegal open door | posizione 1\n"
+		    "2026-11-30 16:06:09.357 | NUOVO | Major | #46166 | Door open time-out | posizione 1\n"
+		    "Inizio ECC800: 2026-11-27 12:00:00 | NUOVO | Warning | #46167 | evento recente | posizione 1 | Rilevato: 2026-11-30 16:06:09.357\n"
+		    "Inizio ECC800: 2026-11-25 23:21:09 | RIENTRATO | Major | #46160 | porta | posizione 1 | Rientro rilevato: 2026-11-30 17:00:00\n", events) != EOF);
+	CHECK(fseek(events, 0, SEEK_SET) == 0);
+	const char *expected[] = {
+		"🟡 NUOVO · Minor · #46136\nAbnormal bypass voltage(ID:0010-1)\nInizio ECC800: 2026-11-25 17:51:15\nPosizione: 0",
+		"🟠 NUOVO · Major · #46160\nIllegal open door\nInizio ECC800: 2026-11-25 23:21:09\nPosizione: 1",
+		"🟠 NUOVO · Major · #46166\nDoor open time-out\nInizio ECC800: 2026-11-26 15:43:14\nPosizione: 1",
+		"🔵 NUOVO · Warning · #46167\nevento recente\nInizio ECC800: 2026-11-27 12:00:00\nPosizione: 1",
+		"🟢 RIENTRATO · Major · #46160\nporta\nInizio ECC800: 2026-11-25 23:21:09\nPosizione: 1\nRientro rilevato: 2026-11-30 17:00:00"
+	};
+	char text[DASHBOARD_SIZE];
+	for (size_t i = 0; i < 5; i++) {
+		CHECK(read_alarm_event(events, csv_path, text, sizeof(text)) == 1);
+		CHECK(strstr(text, expected[i]) != NULL);
+		CHECK(strstr(text, "2026-11-30 16:06:09.357") == NULL);
+	}
+	CHECK(read_alarm_event(events, csv_path, text, sizeof(text)) == 0);
+	CHECK(fclose(events) == 0);
+	CHECK(fclose(csv) == 0);
+	CHECK(unlink(csv_path) == 0);
+}
+
+static void test_alarm_history_command(void)
+{
+	char csv_path[] = "/tmp/alarm-history-test-XXXXXX";
+	int csv_fd = mkstemp(csv_path);
+	CHECK(csv_fd >= 0);
+	FILE *csv = fdopen(csv_fd, "w");
+	CHECK(csv != NULL);
+	CHECK(fputs("\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n",
+		    csv) != EOF);
+	for (int i = 1; i <= 9; i++)
+		CHECK(fprintf(csv,
+			      "\"2026-01-02 03:04:%02d.000\",\"alarm\",\"NUOVO\","
+			      "\"#%d | Major | evento-%02d\",\"\",\"\"\n",
+			      i, 46000 + i, i) > 0);
+	CHECK(fputs("\"2026-11-30 16:00:00\",\"alarm\",\"NUOVO\","
+		    "\"#46136 | Minor | evento-10 | ora ECC800: 2026-11-25 17:51:15\",\"\",\"\"\n"
+		    "\"2026-11-25 23:21:09\",\"alarm\",\"NUOVO\","
+		    "\"#46160 | Major | evento-11 | posizione 1 | rilevato: 2026-11-30 16:00:00 | ora ECC800: 2026-11-25 23:21:09\",\"\",\"\"\n"
+		    "\"2026-11-30 16:01:00\",\"alarm\",\"RIENTRATO\","
+		    "\"#46166 | Major | evento-12 | ora ECC800: 2026-11-26 15:43:14\",\"\",\"\"\n",
+		    csv) != EOF);
+	CHECK(fflush(csv) == 0);
+
+	char history[DASHBOARD_SIZE];
+	CHECK(format_alarm_history(csv_path, history, sizeof(history)) == 0);
+	CHECK(strstr(history, "evento-03") != NULL);
+	CHECK(strstr(history, "evento-12") != NULL);
+	CHECK(strstr(history, "evento-02") == NULL);
+	CHECK(strstr(history, "🟠 NUOVO · Major · #46003\nevento-03\nInizio ECC800: non disponibile") != NULL);
+	CHECK(strstr(history, "🟡 NUOVO · Minor · #46136\nevento-10\nInizio ECC800: 2026-11-25 17:51:15") != NULL);
+	CHECK(strstr(history, "🟠 NUOVO · Major · #46160\nevento-11\nInizio ECC800: 2026-11-25 23:21:09") != NULL);
+	CHECK(strstr(history, "rilevato: 2026-11-30 16:00:00") == NULL);
+	CHECK(strstr(history, "🟢 RIENTRATO · Major · #46166\nevento-12\nInizio ECC800: 2026-11-26 15:43:14") != NULL);
+	CHECK(strstr(history, "Rientro rilevato: 2026-11-30 16:01:00") != NULL);
+	CHECK(is_command("/allarmi", "/allarmi"));
+	CHECK(is_command("/allarmi@monitor_bot", "/allarmi"));
+	CHECK(!is_command("/allarmissimo", "/allarmi"));
+
+	struct sockaddr_in address;
+	int listener = open_test_listener(&address);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		alarm(15);
+		serve_test_request(listener, 0, "Inizio ECC800: 2026-11-26 15:43:14");
+		close(listener);
+		_exit(0);
+	}
+	CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+	char base[64];
+	CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+		       ntohs(address.sin_port)) > 0);
+	const char *updates =
+		"{\"ok\":true,\"result\":["
+		"{\"update_id\":5,\"message\":{\"chat\":{\"id\":999},\"text\":\"/allarmi\"}},"
+		"{\"update_id\":6,\"message\":{\"chat\":{\"id\":123},\"text\":\"/allarmi\"}}]}";
+	int64_t offset = 0;
+	unsigned int retry_seconds = 5;
+	telegram_connection_t connection = {0};
+	dashboard_sample_t latest = {0};
+	live_view_t live_view = {0};
+	history_delivery_t delivery = {0};
+	CHECK(process_telegram_updates(updates, 200, base, "TEST", "123", 123,
+				       csv_path, &offset, &retry_seconds, &connection,
+				       &latest, 0, &live_view, &delivery, 0) == 0);
+	CHECK(offset == 7);
+	curl_global_cleanup();
+	CHECK(close(listener) == 0);
+	int child_status;
+	CHECK(waitpid(child, &child_status, 0) == child);
+	CHECK(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+	CHECK(fclose(csv) == 0);
+	CHECK(unlink(csv_path) == 0);
+}
+
+static void test_live_commands(void)
+{
+	FILE *file = tmpfile();
+	CHECK(file != NULL);
+	write_sample(file, "latest", 1);
+	CHECK(fseek(file, 0, SEEK_SET) == 0);
+	csv_reader_t reader = {0};
+	dashboard_sample_t sample = {0};
+	int updated = 0;
+	CHECK(read_available_samples(file, &reader, &sample, &updated) == 0 && updated);
+
+	struct sockaddr_in address;
+	int listener = open_test_listener(&address);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		alarm(15);
+		serve_test_request(listener, 0, "Campione: latest\n\n⚡ ALIMENTAZIONE");
+		serve_test_request(listener, 0, "Campione: latest\n\n🖥 SISTEMA LOCALE");
+		serve_test_request(listener, 0, "ALLARMI ATTIVI");
+		serve_test_request(listener, 0, "Comandi disponibili:");
+		serve_test_request(listener, 0, "Comando non riconosciuto.");
+		serve_test_request(listener, 0, "Campione: latest\n\n🌡 TEMPERATURE");
+		serve_test_request(listener, 0, "Campione non ancora disponibile");
+		close(listener);
+		_exit(0);
+	}
+	CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+	char base[64];
+	CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+		       ntohs(address.sin_port)) > 0);
+	const char *updates =
+		"{\"ok\":true,\"result\":["
+		"{\"update_id\":1,\"message\":{\"chat\":{\"id\":999},\"text\":\"/temperatura\"}},"
+		"{\"update_id\":2,\"message\":{\"chat\":{\"id\":123},\"text\":\"/alimentazione\"}},"
+		"{\"update_id\":3,\"message\":{\"chat\":{\"id\":123},\"text\":\"/sistema\"}},"
+		"{\"update_id\":4,\"message\":{\"chat\":{\"id\":123},\"text\":\"/dashboard\"}},"
+		"{\"update_id\":5,\"message\":{\"chat\":{\"id\":123},\"text\":\"/aiuto\"}},"
+		"{\"update_id\":6,\"message\":{\"chat\":{\"id\":123},\"text\":\"/sconosciuto\"}},"
+		"{\"update_id\":7,\"message\":{\"chat\":{\"id\":123},\"text\":\"/temperatura@monitor_bot\"}}]}";
+	int64_t offset = 0;
+	unsigned int retry_seconds = 5;
+	telegram_connection_t connection = {0};
+	live_view_t live_view = {0};
+	history_delivery_t delivery = {0};
+	CHECK(process_telegram_updates(updates, 200, base, "TEST", "123", 123,
+				       "unused", &offset, &retry_seconds, &connection,
+				       &sample, 1, &live_view, &delivery, 10) == 0);
+	CHECK(offset == 8);
+	CHECK(live_view.view == VIEW_TEMPERATURE && live_view.message_id == 42);
+	CHECK(live_view.pending == 0 && live_view.next_send == 12);
+	const char *no_sample =
+		"{\"ok\":true,\"result\":[{\"update_id\":8,\"message\":"
+		"{\"chat\":{\"id\":123},\"text\":\"/sistema\"}}]}";
+	CHECK(process_telegram_updates(no_sample, 200, base, "TEST", "123", 123,
+				       "unused", &offset, &retry_seconds, &connection,
+				       &sample, 0, &live_view, &delivery, 20) == 0);
+	CHECK(offset == 9 && live_view.view == VIEW_SYSTEM && live_view.message_id == 42);
+	curl_global_cleanup();
+	CHECK(close(listener) == 0);
+	int status;
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	CHECK(fclose(file) == 0);
+}
+
 static void serve_test_request(int listener, int editing, const char *expected_text)
 {
-	struct pollfd event = {.fd = listener, .events = POLLIN};
-	CHECK(poll(&event, 1, 10000) == 1);
-	int client = accept(listener, NULL, NULL);
-	CHECK(client >= 0);
-	char request[16384] = {0};
-	size_t used = 0;
-	size_t expected = 0;
-	ssize_t bytes = recv(client, request, sizeof(request) - 1, 0);
-	while (bytes > 0) {
-		used += (size_t)bytes;
-		request[used] = '\0';
-		char *body = strstr(request, "\r\n\r\n");
-		char *content_length = strstr(request, "Content-Length:");
-		if (body != NULL && content_length != NULL) {
-			expected = (size_t)(body + 4 - request) +
-				(size_t)strtoul(content_length + strlen("Content-Length:"), NULL, 10);
-			if (used >= expected)
+	char request[16384];
+	size_t expected;
+	size_t used;
+	int client;
+	for (;;) {
+		struct pollfd event = {.fd = listener, .events = POLLIN};
+		CHECK(poll(&event, 1, 10000) == 1);
+		client = accept(listener, NULL, NULL);
+		CHECK(client >= 0);
+		memset(request, 0, sizeof(request));
+		used = 0;
+		expected = 0;
+		ssize_t bytes = recv(client, request, sizeof(request) - 1, 0);
+		while (bytes > 0) {
+			used += (size_t)bytes;
+			request[used] = '\0';
+			char *body = strstr(request, "\r\n\r\n");
+			if (body != NULL && strncmp(request, "GET ", 4) == 0)
 				break;
+			char *content_length = strstr(request, "Content-Length:");
+			if (body != NULL && content_length != NULL) {
+				expected = (size_t)(body + 4 - request) +
+					(size_t)strtoul(content_length +
+							 strlen("Content-Length:"), NULL, 10);
+				if (used >= expected)
+					break;
+			}
+			CHECK(used < sizeof(request) - 1);
+			bytes = recv(client, request + used, sizeof(request) - 1 - used, 0);
 		}
-		CHECK(used < sizeof(request) - 1);
-		bytes = recv(client, request + used, sizeof(request) - 1 - used, 0);
+		if (strncmp(request, "GET /botTEST/getUpdates?", 24) == 0) {
+			const char *body = "{\"ok\":true,\"result\":[]}";
+			char response[256];
+			int length = snprintf(response, sizeof(response),
+					      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+					      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+					      strlen(body), body);
+			CHECK(length > 0 && (size_t)length < sizeof(response));
+			CHECK(send(client, response, (size_t)length, 0) == length);
+			CHECK(close(client) == 0);
+			continue;
+		}
+		break;
 	}
 	CHECK(expected != 0 && used >= expected);
 	CHECK(strstr(request, !editing ? "POST /botTEST/sendMessage " :
 		     "POST /botTEST/editMessageText ") != NULL);
 	CHECK(strstr(request, "name=\"chat_id\"") != NULL);
 	CHECK(strstr(request, "name=\"text\"") != NULL);
+	if (strstr(request, expected_text) == NULL)
+		fprintf(stderr, "Test HTTP: testo atteso non trovato: %s\n", expected_text);
 	CHECK(strstr(request, expected_text) != NULL);
+	if (strcmp(expected_text, "Connessione Telegram riuscita.") == 0) {
+		CHECK(strstr(request, "/temperatura") != NULL);
+		CHECK(strstr(request, "/alimentazione") != NULL);
+		CHECK(strstr(request, "/sistema") != NULL);
+		CHECK(strstr(request, "/allarmi") != NULL);
+		CHECK(strstr(request, "/dashboard") != NULL);
+		CHECK(strstr(request, "/aiuto") != NULL);
+	}
 	CHECK((strstr(request, "name=\"message_id\"") != NULL) == editing);
 	const char *body = "{\"ok\":true,\"result\":{\"message_id\":42}}";
+	char response[512];
+	int length = snprintf(response, sizeof(response),
+			      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+			      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+			      strlen(body), body);
+	CHECK(length > 0 && (size_t)length < sizeof(response));
+	CHECK(send(client, response, (size_t)length, 0) == length);
+	CHECK(close(client) == 0);
+}
+
+static void serve_optional_get_updates(int listener)
+{
+	struct pollfd event = {.fd = listener, .events = POLLIN};
+	if (poll(&event, 1, 1000) != 1)
+		return;
+	int client = accept(listener, NULL, NULL);
+	CHECK(client >= 0);
+	char request[1024] = {0};
+	CHECK(recv(client, request, sizeof(request) - 1, 0) > 0);
+	CHECK(strncmp(request, "GET /botTEST/getUpdates?", 24) == 0);
+	const char *body = "{\"ok\":true,\"result\":[]}";
+	char response[256];
+	int length = snprintf(response, sizeof(response),
+			      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+			      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+			      strlen(body), body);
+	CHECK(length > 0 && (size_t)length < sizeof(response));
+	CHECK(send(client, response, (size_t)length, 0) == length);
+	CHECK(close(client) == 0);
+}
+
+static void interrupt_get_updates(int listener)
+{
+	struct pollfd event = {.fd = listener, .events = POLLIN};
+	CHECK(poll(&event, 1, 10000) == 1);
+	int client = accept(listener, NULL, NULL);
+	CHECK(client >= 0);
+	char request[1024] = {0};
+	CHECK(recv(client, request, sizeof(request) - 1, 0) > 0);
+	CHECK(strncmp(request, "GET /botTEST/getUpdates?", 24) == 0);
+	CHECK(close(client) == 0);
+}
+
+static void serve_temperature_command(int listener)
+{
+	struct pollfd event = {.fd = listener, .events = POLLIN};
+	CHECK(poll(&event, 1, 10000) == 1);
+	int client = accept(listener, NULL, NULL);
+	CHECK(client >= 0);
+	char request[1024] = {0};
+	CHECK(recv(client, request, sizeof(request) - 1, 0) > 0);
+	CHECK(strncmp(request, "GET /botTEST/getUpdates?", 24) == 0);
+	const char *body =
+		"{\"ok\":true,\"result\":[{\"update_id\":10,\"message\":"
+		"{\"chat\":{\"id\":123},\"text\":\"/temperatura\"}}]}";
 	char response[512];
 	int length = snprintf(response, sizeof(response),
 			      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -237,10 +565,13 @@ static void test_http_send_and_edit(void)
 		       ntohs(address.sin_port)) > 0);
 	int64_t message_id = 0;
 	unsigned int retry = 5;
-	CHECK(send_dashboard(base, "TEST", "123", "valore di prova", &message_id, &retry)
+	telegram_connection_t connection = {0};
+	CHECK(send_dashboard(base, "TEST", "123", "valore di prova", &message_id, &retry,
+			     &connection)
 	      == TELEGRAM_ACCEPTED);
 	CHECK(message_id == 42);
-	CHECK(send_dashboard(base, "TEST", "123", "valore di prova", &message_id, &retry)
+	CHECK(send_dashboard(base, "TEST", "123", "valore di prova", &message_id, &retry,
+			     &connection)
 	      == TELEGRAM_ACCEPTED);
 	CHECK(message_id == 42);
 	curl_global_cleanup();
@@ -250,9 +581,231 @@ static void test_http_send_and_edit(void)
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void serve_rate_limit(int listener, unsigned int delay)
+{
+	int client = accept(listener, NULL, NULL);
+	CHECK(client >= 0);
+	char request[16384] = {0};
+	size_t used = 0;
+	ssize_t bytes = recv(client, request, sizeof(request) - 1, 0);
+	while (bytes > 0) {
+		used += (size_t)bytes;
+		request[used] = '\0';
+		char *body = strstr(request, "\r\n\r\n");
+		char *content_length = strstr(request, "Content-Length:");
+		if (body != NULL && content_length != NULL &&
+		    used >= (size_t)(body + 4 - request) +
+		    (size_t)strtoul(content_length + strlen("Content-Length:"), NULL, 10))
+			break;
+		CHECK(used < sizeof(request) - 1);
+		bytes = recv(client, request + used, sizeof(request) - 1 - used, 0);
+	}
+	CHECK(bytes > 0);
+	char body[128];
+	int body_length = snprintf(body, sizeof(body),
+				   "{\"ok\":false,\"parameters\":{\"retry_after\":%u}}", delay);
+	CHECK(body_length > 0 && (size_t)body_length < sizeof(body));
+	char response[512];
+	int length = snprintf(response, sizeof(response),
+			      "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n"
+			      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+			      strlen(body), body);
+	CHECK(length > 0 && (size_t)length < sizeof(response));
+	CHECK(send(client, response, (size_t)length, 0) == length);
+	CHECK(close(client) == 0);
+}
+
+static void test_rate_limit_blocks_all_requests(void)
+{
+	struct sockaddr_in address;
+	int listener = open_test_listener(&address);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		alarm(10);
+		serve_rate_limit(listener, 30);
+		struct pollfd event = {.fd = listener, .events = POLLIN};
+		CHECK(poll(&event, 1, 1000) == 0);
+		CHECK(close(listener) == 0);
+		_exit(0);
+	}
+	CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+	char base[64];
+	CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+		       ntohs(address.sin_port)) > 0);
+	telegram_connection_t connection = {0};
+	int64_t message_id = 0;
+	unsigned int retry_seconds = 5;
+	CHECK(send_dashboard(base, "TEST", "123", "test", &message_id, &retry_seconds,
+			     &connection) == TELEGRAM_ERROR);
+	CHECK(retry_seconds == 30 && connection.outage_pending == 0);
+	retry_seconds = 5;
+	CHECK(send_dashboard(base, "TEST", "123", "test", &message_id, &retry_seconds,
+			     &connection) == TELEGRAM_ERROR);
+	CHECK(retry_seconds > 0 && retry_seconds <= 30);
+	int64_t offset = 0;
+	dashboard_sample_t latest = {0};
+	live_view_t live_view = {0};
+	history_delivery_t delivery = {0};
+	CHECK(poll_telegram_updates(base, "TEST", "123", 123, "unused", &offset,
+				    &retry_seconds, &connection, &latest, 0,
+				    &live_view, &delivery, 0) == -1);
+	curl_global_cleanup();
+	CHECK(close(listener) == 0);
+	int status;
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_long_history_resumes_after_rate_limit(void)
+{
+	char path[] = "/tmp/telegram-long-history-XXXXXX";
+	int fd = mkstemp(path);
+	CHECK(fd >= 0);
+	FILE *csv = fdopen(fd, "w");
+	CHECK(csv != NULL);
+	CHECK(fputs("\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n",
+		    csv) != EOF);
+	char alarm_text[256], timestamp[64], start[64];
+	memset(alarm_text, 'a', sizeof(alarm_text) - 1);
+	alarm_text[sizeof(alarm_text) - 1] = '\0';
+	memset(timestamp, 't', sizeof(timestamp) - 1);
+	timestamp[sizeof(timestamp) - 1] = '\0';
+	memset(start, 's', sizeof(start) - 1);
+	start[sizeof(start) - 1] = '\0';
+	for (int i = 0; i < 10; i++)
+		CHECK(fprintf(csv, "\"%s\",\"alarm\",\"RIENTRATO\","
+			      "\"#%d | Major | %s | posizione 1 | ora ECC800: %s\",\"\",\"\"\n",
+			      timestamp, 46000 + i, alarm_text, start) > 0);
+	CHECK(fflush(csv) == 0);
+	char formatted[ALARM_HISTORY_SIZE];
+	CHECK(format_alarm_history(path, formatted, sizeof(formatted)) == 0);
+	CHECK(strlen(formatted) >= DASHBOARD_SIZE);
+	CHECK(strstr(formatted, "#46000") != NULL && strstr(formatted, "#46009") != NULL);
+
+	struct sockaddr_in address;
+	int listener = open_test_listener(&address);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		alarm(15);
+		serve_test_request(listener, 0, "#46000");
+		serve_rate_limit(listener, 1);
+		serve_test_request(listener, 0, "#46009");
+		CHECK(close(listener) == 0);
+		_exit(0);
+	}
+	CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+	char base[64];
+	CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+		       ntohs(address.sin_port)) > 0);
+	const char *updates =
+		"{\"ok\":true,\"result\":[{\"update_id\":10,\"message\":"
+		"{\"chat\":{\"id\":123},\"text\":\"/allarmi\"}}]}";
+	int64_t offset = 0;
+	unsigned int retry_seconds = 5;
+	telegram_connection_t connection = {0};
+	dashboard_sample_t sample = {0};
+	live_view_t live_view = {0};
+	history_delivery_t delivery = {0};
+	CHECK(process_telegram_updates(updates, 200, base, "TEST", "123", 123, path,
+				       &offset, &retry_seconds, &connection, &sample, 0,
+				       &live_view, &delivery, 0) == -1);
+	CHECK(offset == 0 && delivery.active && delivery.position > 0);
+	CHECK(retry_seconds == 1);
+	sleep(2);
+	CHECK(process_telegram_updates(updates, 200, base, "TEST", "123", 123, path,
+				       &offset, &retry_seconds, &connection, &sample, 0,
+				       &live_view, &delivery, 2) == 0);
+	CHECK(offset == 11 && !delivery.active);
+	curl_global_cleanup();
+	CHECK(close(listener) == 0);
+	int status;
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	CHECK(fclose(csv) == 0);
+	CHECK(unlink(path) == 0);
+}
+
 static void test_dashboard_lifecycle(void)
 {
 	char path[] = "/tmp/telegram-dashboard-test-XXXXXX";
+	int fd = mkstemp(path);
+	CHECK(fd >= 0);
+	FILE *writer = fdopen(fd, "w");
+	CHECK(writer != NULL);
+	char events_path[] = "/tmp/telegram-events-test-XXXXXX";
+	int events_fd = mkstemp(events_path);
+	CHECK(events_fd >= 0);
+	FILE *events_writer = fdopen(events_fd, "w");
+	CHECK(events_writer != NULL);
+	CHECK(fputs("\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n",
+		    writer) != EOF);
+	write_sample(writer, "first", 0);
+	CHECK(fflush(writer) == 0);
+
+	struct sockaddr_in address;
+	int listener = open_test_listener(&address);
+	char base[64];
+	CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+		       ntohs(address.sin_port)) > 0);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		alarm(35);
+		struct sigaction action = {0};
+		action.sa_handler = handle_stop_signal;
+		sigemptyset(&action.sa_mask);
+		CHECK(sigaction(SIGTERM, &action, NULL) == 0);
+		FILE *reader = fopen(path, "r");
+		CHECK(reader != NULL);
+		FILE *events_reader = fopen(events_path, "r");
+		CHECK(events_reader != NULL);
+		CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+		int result = run_dashboard(reader, events_reader, path, base,
+					   "TEST", "123", 123);
+		curl_global_cleanup();
+		CHECK(fclose(events_reader) == 0);
+		CHECK(fclose(reader) == 0);
+		_exit(result == 0 ? 0 : 1);
+	}
+	serve_test_request(listener, 0, "Connessione Telegram riuscita.");
+	serve_test_request(listener, 0, "Campione: first");
+	interrupt_get_updates(listener);
+	write_sample(writer, "second", 1);
+	CHECK(fflush(writer) == 0);
+	serve_test_request(listener, 1, "Campione: second");
+	char recovery[256];
+	CHECK(snprintf(recovery, sizeof(recovery),
+		       "Comunicazione Telegram interrotta: %s. Comunicazione ripristinata.",
+		       curl_easy_strerror(CURLE_GOT_NOTHING)) > 0);
+	serve_test_request(listener, 0, recovery);
+	CHECK(fputs("second | NUOVO | Critical | #46136 | Test alarm | posizione 0\n",
+		    events_writer) != EOF);
+	CHECK(fflush(events_writer) == 0);
+	serve_test_request(listener, 0, "Inizio ECC800: 2026-01-01 01:02:03");
+	serve_temperature_command(listener);
+	serve_test_request(listener, 0, "Campione: second\n\n🌡 TEMPERATURE");
+	write_sample(writer, "third", 0);
+	CHECK(fflush(writer) == 0);
+	serve_test_request(listener, 1, "Campione: third\n\n🖥 SISTEMA LOCALE");
+	serve_test_request(listener, 1, "Campione: third\n\n🌡 TEMPERATURE");
+	serve_optional_get_updates(listener);
+	CHECK(kill(child, SIGTERM) == 0);
+	serve_test_request(listener, 0, "Dashboard Telegram disconnessa: richiesta di arresto (SIGTERM).");
+	int status;
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	CHECK(close(listener) == 0);
+	CHECK(fclose(writer) == 0);
+	CHECK(fclose(events_writer) == 0);
+	CHECK(unlink(path) == 0);
+	CHECK(unlink(events_path) == 0);
+}
+
+static void test_dashboard_failure_notification(void)
+{
+	char path[] = "/tmp/telegram-failure-test-XXXXXX";
 	int fd = mkstemp(path);
 	CHECK(fd >= 0);
 	FILE *writer = fdopen(fd, "w");
@@ -271,23 +824,21 @@ static void test_dashboard_lifecycle(void)
 	CHECK(child >= 0);
 	if (child == 0) {
 		alarm(20);
-		struct sigaction action = {0};
-		action.sa_handler = handle_stop_signal;
-		sigemptyset(&action.sa_mask);
-		CHECK(sigaction(SIGTERM, &action, NULL) == 0);
 		FILE *reader = fopen(path, "r");
-		CHECK(reader != NULL);
+		FILE *events = tmpfile();
+		CHECK(reader != NULL && events != NULL);
 		CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
-		int result = run_dashboard(reader, base, "TEST", "123");
+		int result = run_dashboard(reader, events, path, base, "TEST", "123", 123);
 		curl_global_cleanup();
+		CHECK(fclose(events) == 0);
 		CHECK(fclose(reader) == 0);
-		_exit(result == 0 ? 0 : 1);
+		_exit(result == -1 ? 0 : 1);
 	}
+	serve_test_request(listener, 0, "Connessione Telegram riuscita.");
 	serve_test_request(listener, 0, "Campione: first");
-	write_sample(writer, "second", 1);
+	CHECK(fputs("riga non valida\n", writer) != EOF);
 	CHECK(fflush(writer) == 0);
-	serve_test_request(listener, 1, "Campione: second");
-	CHECK(kill(child, SIGTERM) == 0);
+	serve_test_request(listener, 0, "Dashboard Telegram disconnessa: errore di lettura del CSV.");
 	int status;
 	CHECK(waitpid(child, &status, 0) == child);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -304,8 +855,15 @@ int main(void)
 	test_invalid_csv_row();
 	test_dashboard_format();
 	test_api_response();
+	test_alarm_presentation();
+	test_legacy_alarm_notifications();
+	test_alarm_history_command();
+	test_live_commands();
 	test_http_send_and_edit();
+	test_rate_limit_blocks_all_requests();
+	test_long_history_resumes_after_rate_limit();
 	test_dashboard_lifecycle();
+	test_dashboard_failure_notification();
 	puts("Tutti i test della dashboard Telegram sono stati superati.");
 	return EXIT_SUCCESS;
 }
