@@ -1052,6 +1052,23 @@ static int log_startup(daemon_log_t *log, const char *host, const char *csv_path
 static int start_snmp_session(daemon_resources_t *resources,
 			      const program_options_t *options)
 {
+	/* Validate SNMP v3 protocols BEFORE attempting to initialize. */
+	if (strcmp(options->snmp_sec_level, "noAuthNoPriv") != 0) {
+		int auth_valid = validate_snmp_auth_protocol(options->snmp_auth_proto);
+		if (auth_valid != 0) {
+			return report_error(resources->log, NULL,
+					    "ERRORE: protocollo di autenticazione SNMP v3 non valido");
+		}
+	}
+
+	if (strcmp(options->snmp_sec_level, "authPriv") == 0) {
+		int priv_valid = validate_snmp_priv_protocol(options->snmp_priv_proto);
+		if (priv_valid != 0) {
+			return report_error(resources->log, NULL,
+					    "ERRORE: protocollo di encryption SNMP v3 non valido");
+		}
+	}
+
 	int snmp_status = snmp_client_init(options->host,
 					   options->snmp_user,
 					   options->snmp_sec_level,
@@ -1193,9 +1210,44 @@ static int close_log_file(daemon_log_t *log, int exit_status)
 }
 
 /**
+ * Determina il path assoluto della directory dove è installato il daemon.
+ * Usa /proc/self/exe per ottenere il path assoluto dell'eseguibile corrente.
+ * @param daemon_dir Buffer dove scrivere la directory (PATH_SIZE bytes).
+ * @return 0 se successo, -1 altrimenti.
+ */
+static int get_daemon_directory(char *daemon_dir, size_t size)
+{
+	char exe_path[PATH_SIZE];
+	ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+	if (len == -1) {
+		perror("readlink(/proc/self/exe)");
+		return -1;
+	}
+
+	exe_path[len] = '\0';
+
+	/* Rimuovi il nome dell'eseguibile per ottenere la directory. */
+	char *last_slash = strrchr(exe_path, '/');
+	if (last_slash == NULL) {
+		fprintf(stderr, "Errore: path dell'eseguibile non contiene slash\n");
+		return -1;
+	}
+
+	size_t dir_len = last_slash - exe_path;
+	if (dir_len >= size) {
+		fprintf(stderr, "Errore: path della directory troppo lungo\n");
+		return -1;
+	}
+
+	strncpy(daemon_dir, exe_path, dir_len);
+	daemon_dir[dir_len] = '\0';
+	return 0;
+}
+
+/**
  * Lancia il monitor Telegram come processo figlio (non-bloccante).
  * Se il lancio fallisce, il daemon continua normalmente.
- * Cercherà telegram-dashboard in ./build/, poi nel PATH.
+ * Cercherà telegram-dashboard nella stessa directory del daemon.
  * @param resources Struttura per tracciare il PID del processo figlio.
  * @param csv_path Percorso del file CSV da passare al monitor.
  * @param log Log daemon per registrare l'avvio.
@@ -1214,9 +1266,27 @@ static int launch_telegram_monitor(daemon_resources_t *resources,
 
 	if (pid == 0) {
 		/* Processo figlio: lancia telegram-dashboard */
-		/* Prova: ./build/telegram-dashboard, poi telegram-dashboard nel PATH */
-		execl("./build/telegram-dashboard", "telegram-dashboard", csv_path, NULL);
+		char daemon_dir[PATH_SIZE];
+		int dir_status = get_daemon_directory(daemon_dir, sizeof(daemon_dir));
+		if (dir_status != 0) {
+			perror("get_daemon_directory");
+			exit(EXIT_FAILURE);
+		}
+
+		char telegram_dashboard_path[PATH_SIZE];
+		int path_len = snprintf(telegram_dashboard_path, sizeof(telegram_dashboard_path),
+				       "%s/telegram-dashboard", daemon_dir);
+		if (path_len < 0 || (size_t)path_len >= sizeof(telegram_dashboard_path)) {
+			fprintf(stderr, "Errore: path telegram-dashboard troppo lungo\n");
+			exit(EXIT_FAILURE);
+		}
+
+		/* Lancia telegram-dashboard con il path assoluto */
+		execl(telegram_dashboard_path, "telegram-dashboard", csv_path, NULL);
+
+		/* Se exec fallisce, prova nel PATH come fallback */
 		execlp("telegram-dashboard", "telegram-dashboard", csv_path, NULL);
+
 		/* Se exec fallisce, il processo figlio esce con exit code 127 */
 		perror("exec telegram-dashboard");
 		exit(EXIT_FAILURE);

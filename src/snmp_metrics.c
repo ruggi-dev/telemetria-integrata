@@ -674,6 +674,59 @@ static int parse_all_oids(void)
  * @param proto Nome del protocollo (es. "MD5", "SHA", "SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512")
  * @return Puntatore all'OID, oppure NULL se protocollo non riconosciuto.
  */
+int validate_snmp_auth_protocol(const char *proto)
+{
+	if (proto == NULL || proto[0] == '\0') {
+		return -1;
+	}
+
+	if (strcmp(proto, "MD5") == 0) {
+		return 0;
+	}
+	if (strcmp(proto, "SHA") == 0 || strcmp(proto, "SHA-1") == 0) {
+		return 0;
+	}
+	
+	fprintf(stderr, "Protocollo di autenticazione non riconosciuto: %s\n", proto);
+	fprintf(stderr, "Protocolli supportati (da Net-SNMP): MD5, SHA, SHA-1\n");
+	return -1;
+}
+
+/**
+ * Verifica se il protocollo di encryption SNMP v3 è supportato.
+ * @param proto Nome del protocollo (es. "DES", "AES", "AES-128", "AES-192", "AES-256")
+ * @return 0 se supportato, -1 altrimenti con messaggio di errore su stderr.
+ */
+int validate_snmp_priv_protocol(const char *proto)
+{
+	if (proto == NULL || proto[0] == '\0') {
+		return -1;
+	}
+
+	if (strcmp(proto, "DES") == 0) {
+		return 0;
+	}
+	if (strcmp(proto, "AES") == 0 || strcmp(proto, "AES-128") == 0) {
+		return 0;
+	}
+	if (strcmp(proto, "AES-192") == 0) {
+		return 0;
+	}
+	if (strcmp(proto, "AES-256") == 0) {
+		return 0;
+	}
+
+	fprintf(stderr, "Protocollo di encryption non riconosciuto: %s\n", proto);
+	fprintf(stderr, "Protocolli supportati (da Net-SNMP): DES, AES, AES-128, AES-192, AES-256\n");
+	return -1;
+}
+
+/**
+ * Converte il nome testuale del protocollo di autenticazione SNMP v3
+ * nell'OID corrispondente di Net-SNMP.
+ * @param proto Nome del protocollo (es. "MD5", "SHA", "SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512")
+ * @return Puntatore all'OID, oppure NULL se protocollo non riconosciuto.
+ */
 static oid *get_auth_proto_oid(const char *proto, size_t *oid_len)
 {
 	if (proto == NULL || proto[0] == '\0') {

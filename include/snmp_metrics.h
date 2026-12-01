@@ -37,6 +37,11 @@ int snmp_client_init(const char *host,
 		     const char *snmp_priv_proto,
 		     const char *snmp_priv_pass,
 		     const char *mib_dir);
+
+/* Validation functions for SNMP v3 protocols. */
+int validate_snmp_auth_protocol(const char *proto);
+int validate_snmp_priv_protocol(const char *proto);
+
 /* Always fills all sensor names and errors, including on request failure. */
 int snmp_client_read_metrics(fusion_module_metrics_t *metrics);
 int snmp_client_read_alarms(active_alarm_t *alarms, size_t capacity,

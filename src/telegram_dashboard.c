@@ -1486,7 +1486,7 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 	double next_alarm_send = 0;
 	int64_t update_offset = 0;
 	double next_update_poll = 0;
-	double next_status_send = 0;
+	double next_status_send = -1;  /* Send initial status immediately (< 0 means send on first loop). */
 	telegram_connection_t connection = {0};
 	const char *stop_reason = "errore della dashboard";
 	int result = -1;
