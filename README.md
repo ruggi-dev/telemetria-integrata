@@ -3,6 +3,16 @@
 Monitor integrato delle metriche CPU e I/O locali e dei sensori SNMP del
 FusionModule800 per Linux e WSL 2.
 
+## Funzionalità
+
+- Campionamento periodico di CPU e traffico I/O del sistema locale.
+- Lettura SNMPv3 dei sensori ECC800 e degli allarmi attivi.
+- Registrazione dei campioni e delle transizioni di allarme in CSV e log.
+- Dashboard Telegram opzionale, con viste per categoria, storico degli
+  allarmi e notifiche di apertura e rientro.
+- Intervallo e durata della raccolta configurabili, con arresto tramite
+  `Ctrl+C` o `SIGTERM`.
+
 ## Requisiti
 
 Il programma legge `/proc/stat`, `/proc/diskstats` e `/sys/dev/block`, quindi
@@ -28,11 +38,14 @@ Per eseguire i test:
 
 ```bash
 make test
+make test-telegram-dashboard
 ```
 
-I test non interrogano la centralina reale: il timeout SNMP viene verificato
-con un socket UDP locale. Per i test SNMP serve il MIB Huawei in
-`$HOME/MIB`; se si trova altrove, impostare `ECC_MIB_DIR`.
+`make test` verifica il daemon; `make test-telegram-dashboard` verifica la
+dashboard. I test non interrogano la centralina reale: il timeout SNMP viene
+verificato con un socket UDP locale. Per il daemon e i test SNMP serve il MIB
+Huawei in `$HOME/MIB`; per il daemon si può scegliere un'altra directory con
+`-M`, mentre per i test si usa `ECC_MIB_DIR`.
 
 Il Makefile usa GCC con le opzioni `-std=gnu99 -Wall -Wextra -O2` e crea
 `build/fusionmodule-daemon` e `build/telegram-dashboard`. Per compilare solo
@@ -50,11 +63,44 @@ compilati vengono collocati in `build/`.
 
 ## Avvio
 
-Per la raccolta integrata, impostare `ECC_HOST` (IP della centralina) e `ECC_COMMUNITY` nell'ambiente e avviare:
+Il daemon usa **SNMPv3**. Imposta nell'ambiente l'indirizzo della centralina
+e le credenziali corrispondenti alla configurazione ECC800, ad esempio:
 
 ```bash
+export ECC_HOST='indirizzo-centralina'
+export ECC800_SNMP_USER='utente-snmp'
+export ECC800_SNMP_SEC_LEVEL='authPriv'
+export ECC800_SNMP_AUTH_PROTO='SHA-256'
+export ECC800_SNMP_PRIV_PROTO='AES-256'
+read -rs -p 'Password autenticazione SNMP: ' ECC800_SNMP_AUTH_PASS; printf '\n'
+read -rs -p 'Password cifratura SNMP: ' ECC800_SNMP_PRIV_PASS; printf '\n'
+export ECC800_SNMP_AUTH_PASS ECC800_SNMP_PRIV_PASS
+
 ./build/fusionmodule-daemon
 ```
+
+Sostituisci indirizzo, utente e protocolli con quelli configurati sulla tua
+centralina. Non inserire password reali nel sorgente, nel README o negli
+argomenti del comando.
+
+Il livello di sicurezza può essere `noAuthNoPriv`, `authNoPriv` o `authPriv`.
+L'interfaccia del daemon richiede attualmente **tutte** le variabili
+`ECC800_SNMP_*` mostrate sopra, anche quando il livello scelto non usa
+autenticazione o cifratura; in tal caso i relativi valori non vengono usati
+dalla sessione SNMP.
+
+I nomi di protocollo riconosciuti sono:
+
+- Autenticazione: `MD5`, `SHA`, `SHA-1`, `SHA-224`, `SHA-256`,
+  `SHA-384`, `SHA-512`; sono accettate anche le forme senza trattino da
+  `SHA224` a `SHA512`.
+- Cifratura: `DES`, `AES`, `AES-128`, `AES-192`, `AES-256`.
+
+La disponibilità effettiva dipende dalla libreria Net-SNMP installata e dalla
+configurazione della centralina. `authPriv` usa autenticazione e cifratura;
+`authNoPriv` non cifra i dati e `noAuthNoPriv` non offre né autenticazione né
+cifratura. Proteggi adeguatamente le variabili d'ambiente e usa una rete
+appropriata per i dati monitorati.
 
 Il processo rimane in primo piano e termina con `Ctrl+C` o `SIGTERM`.
 L'host è letto da `ECC_HOST`; `-H` ha la precedenza,
@@ -62,13 +108,12 @@ L'host è letto da `ECC_HOST`; `-H` ha la precedenza,
 seleziona un **nuovo** file CSV. Un file CSV già esistente non viene
 sovrascritto. `-h` mostra l'aiuto. Sono disponibili anche:
 
-- `-c community`: specifica la community SNMPv2c, con precedenza su
-  `ECC_COMMUNITY`. Preferire la variabile d'ambiente: gli argomenti possono
-  essere visibili nella lista dei processi e nella cronologia della shell.
 - `-i secondi`: intervallo nominale tra i campioni, intero positivo
   (predefinito: 1).
 - `-d secondi`: durata della raccolta, intero positivo. Senza questa opzione
   il programma continua fino a Ctrl+C o SIGTERM.
+- `-t`: avvia anche la dashboard Telegram associata al CSV generato. Senza
+  questa opzione la dashboard non viene avviata.
 
 Ad esempio, per raccogliere per un minuto con un campione ogni cinque secondi:
 
@@ -82,6 +127,8 @@ precedente non abbia già raggiunto la fine della raccolta. Una richiesta SNMP
 già avviata può far terminare il programma dopo la durata indicata. Se la
 durata è inferiore all'intervallo, non viene registrato alcun campione.
 
+## Metriche, allarmi e file prodotti
+
 Il programma crea `output/` nella directory corrente se necessario e scrive un
 CSV e un log con nomi univoci. Ogni ciclo ha le colonne `timestamp`, `origine`,
 `metrica`, `valore`, `unita` ed `errore`: due righe per CPU/I/O locali, una per
@@ -90,26 +137,38 @@ ognuno dei 15 OID del raccoglitore SNMP e tre conteggi (`alarms_critical`,
 le richieste SNMP seguono la lettura delle metriche locali, quindi i valori non
 sono necessariamente simultanei. Quando cambia l'elenco degli allarmi, il CSV
 contiene anche una riga `origine=alarm` con l'evento, l'indice, la gravità e
-il testo, oltre all'ora originale comunicata dall'ECC800. Per `NUOVO`, il campo
-`timestamp` riporta l'ora di inizio comunicata dall'ECC800. Se l'ora ECC800
+il testo, oltre all'ora di inizio comunicata dall'ECC800, eventualmente
+corretta dall'offset descritto sotto. Per `NUOVO`, il campo `timestamp`
+riporta tale ora di inizio. Se l'ora ECC800
 non è disponibile, `timestamp` e descrizione indicano `non disponibile`.
 Per `RIENTRATO`, `timestamp` è l'ora in cui il daemon ha rilevato il rientro,
 mentre la descrizione conserva l'ora di inizio dell'allarme.
-Il CSV è la sorgente dello storico consultabile da Telegram.
+Il CSV è la sorgente dello storico consultabile da Telegram. Il log principale
+rimane in `output/`; se si specifica un CSV con `-o`, il log eventi
+`*.alarms.log` viene creato accanto a quel CSV. Anche il log eventi deve essere
+un nuovo file.
 
-L'orologio dell'ECC800 è avanti di circa 6 h 58 min rispetto al PC (fuso
-UTC+8 contro UTC+1, con ~2 min di scarto). Il daemon sottrae questo offset
-dall'ora degli allarmi, quindi CSV e Telegram mostrano l'ora locale del PC
-(la voce `ora ECC800` è già convertita). Per cambiarlo, imposta
+Per impostazione predefinita il daemon sottrae 6 ore e 58 minuti dall'ora
+degli allarmi ECC800, sulla base della configurazione originaria. È un offset
+fisso, non un adattamento automatico al fuso orario o all'ora legale. Per
+adattarlo alla propria installazione, imposta
 `ECC_CLOCK_OFFSET_SECONDS` (secondi da sommare all'ora ECC800; `0` la lascia
-invariata). I CSV già registrati conservano l'ora originale dell'ECC800.
+invariata). La correzione è applicata alle date riconosciute nel formato
+`AAAA-MM-GG hh:mm:ss`; gli altri testi rimangono invariati. Il valore
+risultante viene registrato nel CSV e mostrato da Telegram; modificare
+l'offset non cambia i CSV già registrati.
 
 Gli allarmi attivi dell'ECC800 vengono rilevati con una scansione `GETNEXT`
-della colonna `hwActiveAlarmText` ogni tre secondi circa, indipendentemente
-dalla lettura dei sensori. Per ciascun indice trovato vengono letti livello,
-ora e posizione. Le transizioni di allarme (nuovo e rientrato) sono registrate
+della colonna `hwActiveAlarmText` della tabella dinamica, al primo campione e
+poi al primo ciclo utile dopo almeno tre secondi dalla lettura precedente.
+Per ciascun indice trovato vengono letti livello, ora e posizione. Le
+transizioni di allarme (nuovo e rientrato) sono registrate
 nel CSV, nel log `*.alarms.log` accanto al CSV e nel log principale. Un errore
-temporaneo SNMP conserva l'ultimo conteggio noto e viene riportato nel log.
+temporaneo SNMP conserva l'ultimo conteggio noto e viene riportato nel log;
+prima di una prima lettura riuscita i conteggi sono inizialmente zero.
+I conteggi nel CSV comprendono Critical, Major e Minor, non Warning.
+La lettura gestisce fino a 128 allarmi attivi: se il limite viene superato,
+la scansione fallisce e rimane valido l'ultimo stato noto.
 La tabella espone soltanto gli allarmi ancora attivi, anche se iniziati prima
 dell'avvio: non è una tabella storica. Gli allarmi già rientrati prima
 dell'avvio non possono essere recuperati con questi OID. Lo storico nel CSV
@@ -123,8 +182,19 @@ loop/RAM e dispositivi a blocchi con dispositivi sottostanti; restano possibili
 limitazioni legate alla particolare topologia di storage. CPU e I/O sono del
 computer che esegue il programma, non dell'intero datacenter.
 
-Le temperature sono in °C, la potenza PSU in W, la potenza UPS in kW e il
-carico UPS in percentuale; vengono applicate le scale indicate nel MIB.
+I 15 sensori configurati sono letti insieme con una richiesta SNMP GET:
+
+| Metriche ECC800 | Indici | Unità |
+| --- | --- | --- |
+| Temperatura aria di mandata, ritorno e corridoio freddo | 4121, 4122 per ciascuna | °C |
+| Potenza in ingresso PSU | 4121, 4122 | W |
+| Temperatura sensori ambientali | 4123, 4124 | °C |
+| Potenza attiva in uscita UPS | 4118, 4119 | kW |
+| Carico UPS | 4118, 4119 | % |
+| Potenza in uscita del modulo DC | 111 | raw/10 |
+
+Gli indici sono quelli configurati nel progetto e potrebbero non corrispondere
+a quelli di un'altra installazione. Vengono applicate le scale indicate nel MIB.
 Per la potenza DC il MIB indica un fattore 10 ma non specifica l'unità:
 il CSV la identifica come `raw/10`, senza assumere che sia W. Nessuna di
 queste potenze rappresenta necessariamente il consumo totale del datacenter.
@@ -132,9 +202,6 @@ Se SNMP non risponde o un OID non è disponibile, il valore è vuoto e l'errore
 è registrato nel CSV e nel log; la raccolta delle metriche locali continua.
 Un errore di configurazione iniziale, lettura locale o scrittura termina invece
 il programma con errore.
-
-SNMPv2c non cifra la community: usare il programma solo su una rete protetta
-e sostituire la vecchia community se era stata condivisa.
 
 ## Dashboard Telegram
 
@@ -161,8 +228,31 @@ l'ID o il token del bot. Un chat ID di gruppo puo essere negativo. Non
 inserire il token nel sorgente, negli argomenti o nei log. Se si usa systemd,
 configurare le credenziali anche per il servizio e proteggerle adeguatamente.
 
-Avviare il daemon normalmente, quindi avviare la dashboard in un secondo
-terminale, indicando il percorso mostrato dal daemon dopo `CSV:`:
+Per avviare automaticamente la dashboard con il daemon, imposta le variabili
+Telegram e usa:
+
+```bash
+./build/fusionmodule-daemon -t
+```
+
+Il daemon cerca `telegram-dashboard` nella stessa directory del proprio
+eseguibile e, se necessario, nel `PATH`. La dashboard è un processo separato:
+se il processo figlio non riesce a eseguirla, il daemon continua la raccolta;
+se invece la creazione del processo figlio fallisce, l'avvio del daemon
+termina con errore.
+
+Con `-t`, `Ctrl+C` arresta la raccolta e chiude CSV, log eventi, sessione SNMP
+e log principale. Il daemon comunica quindi l'esito alla dashboard, che tenta
+di inviare in chat l'avviso di arresto volontario e termina. Il completamento
+della durata, `SIGTERM` e gli errori hanno messaggi distinti. Il daemon attende
+la dashboard fino a 15 secondi; se la notifica non può essere inviata o la
+dashboard non termina, segnala il problema sul terminale. La dashboard
+continua a rispettare l'eventuale `retry_after`: se il limite supera il tempo
+disponibile, non invia la richiesta. L'invio non può essere garantito in caso
+di problemi di rete, arresto improvviso o limiti Telegram.
+
+In alternativa, avvia il daemon senza `-t`, quindi avvia la dashboard in un
+secondo terminale, indicando il percorso mostrato dal daemon dopo `CSV:`:
 
 ```bash
 ./build/telegram-dashboard percorso/del/file.csv
@@ -213,9 +303,9 @@ La dashboard invia in chat e scrive sul terminale un avviso quando la
 connessione viene confermata e quando termina, con il motivo dell'arresto.
 In caso di errore di comunicazione, segnala subito il motivo sul terminale
 e lo invia in chat dopo il ripristino. Gli errori HTTP, come il limite 429,
-non indicano necessariamente una perdita di rete. L'avviso di arresto viene
-tentato una sola volta: non può essere garantito se Telegram è irraggiungibile
-o se il processo viene terminato improvvisamente. Gli avvisi di interruzione
+non indicano necessariamente una perdita di rete. Se avviata separatamente,
+la dashboard tenta l'avviso di arresto una sola volta; con `-t` può riprovare
+dopo un limite Telegram, entro il tempo disponibile. Gli avvisi di interruzione
 in attesa sono conservati solo finché la dashboard rimane attiva.
 
 Un invio puo essere ritardato da rete o limiti Telegram: in caso di errore
@@ -226,9 +316,9 @@ Gli errori sono riportati sul terminale della
 dashboard. Se una risposta di creazione viene persa dopo che Telegram ha
 accettato il messaggio, un tentativo successivo puo creare un duplicato.
 La dashboard non rileva automaticamente la fine del daemon: l'ora mostrata
-nel messaggio permette di riconoscere dati non piu aggiornati. Terminare
-anche la dashboard con `Ctrl+C` o `SIGTERM`; se il daemon crea un nuovo CSV,
-riavviarla indicando il nuovo percorso.
+nel messaggio permette di riconoscere dati non piu aggiornati. Se avviata
+separatamente, terminare anche la dashboard con `Ctrl+C` o `SIGTERM`; se il
+daemon crea un nuovo CSV, riavviarla indicando il nuovo percorso.
 
 L'uso della dashboard invia le metriche, i timestamp e i testi degli allarmi
 ai server Telegram. Verificare che cio sia consentito per i dati monitorati.

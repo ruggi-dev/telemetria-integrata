@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <json-c/json.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -9,10 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "fusion_sensors.h"
+#include "telegram_control.h"
 
 #define RESPONSE_SIZE 65536
 #define DASHBOARD_SIZE 4096
@@ -137,7 +141,24 @@ typedef struct {
 } telegram_connection_t;
 
 static volatile sig_atomic_t stopping;
+static int shutdown_control_fd = -1;
 static int monotonic_seconds(double *seconds);
+
+static int daemon_control_pending(void)
+{
+	if (stopping) {
+		return 1;
+	}
+	if (shutdown_control_fd < 0) {
+		return 0;
+	}
+	char reason;
+	ssize_t received = recv(shutdown_control_fd, &reason, 1, MSG_PEEK | MSG_DONTWAIT);
+	if (received >= 0) {
+		return 1;
+	}
+	return errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+}
 
 // Funzione per validare le etichette dei sensori prima di iniziare il ciclo principale.
 static int validate_sensor_labels(void)
@@ -991,6 +1012,9 @@ static int send_alarm_history(const char *api_base, const char *token,
 	const char *cursor = history->text + history->position;
 	size_t remaining = strlen(cursor);
 	while (remaining > 0) {
+		if (daemon_control_pending()) {
+			return -1;
+		}
 		size_t length = remaining;
 		const char *next = cursor + remaining;
 		if (length >= DASHBOARD_SIZE) {
@@ -1081,6 +1105,10 @@ static int process_telegram_updates(const char *body, long http_status,
 
 	size_t update_count = json_object_array_length(updates);
 	for (size_t i = 0; i < update_count; i++) {
+		if (daemon_control_pending()) {
+			json_object_put(root);
+			return 0;
+		}
 		struct json_object *update = json_object_array_get_idx(updates, i);
 		struct json_object *update_id_value = NULL;
 		int update_is_object = update != NULL &&
@@ -1452,9 +1480,92 @@ static int monotonic_seconds(double *seconds)
 	return 0;
 }
 
+static int receive_daemon_stop(int control_fd, char *reason)
+{
+	ssize_t received = recv(control_fd, reason, 1, MSG_DONTWAIT);
+	if (received == 1) {
+		if (*reason == TELEGRAM_STOP_USER || *reason == TELEGRAM_STOP_COMPLETE ||
+		    *reason == TELEGRAM_STOP_SIGNAL || *reason == TELEGRAM_STOP_ERROR) {
+			return 1;
+		}
+		fprintf(stderr, "Motivo di arresto del daemon non valido.\n");
+		return -1;
+	}
+	if (received == 0) {
+		fprintf(stderr, "Canale del daemon chiuso senza notifica di arresto.\n");
+		return -1;
+	}
+	if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+		return 0;
+	}
+	perror("Lettura canale daemon");
+	return -1;
+}
+
+static int send_shutdown_notification(const char *api_base, const char *token,
+				      const char *chat_id, const char *text,
+				      telegram_connection_t *connection)
+{
+	double now;
+	if (monotonic_seconds(&now) != 0) {
+		perror("Orologio notifica arresto");
+		return -1;
+	}
+	double deadline = now + TELEGRAM_NOTIFICATION_WAIT_SECONDS;
+	for (;;) {
+		unsigned int retry_seconds = 5;
+		int deferred = defer_rate_limited_request(connection, &retry_seconds);
+		if (deferred < 0) {
+			return -1;
+		}
+		if (deferred > 0) {
+			if (monotonic_seconds(&now) != 0) {
+				perror("Orologio notifica arresto");
+				return -1;
+			}
+			if (now + retry_seconds + 5 > deadline) {
+				fprintf(stderr, "Telegram: limite attivo oltre il tempo di arresto.\n");
+				return -1;
+			}
+			struct timespec pause = {.tv_sec = retry_seconds};
+			int sleep_status = nanosleep(&pause, &pause);
+			while (sleep_status != 0 && errno == EINTR) {
+				sleep_status = nanosleep(&pause, &pause);
+			}
+			if (sleep_status != 0) {
+				perror("Attesa limite Telegram");
+				return -1;
+			}
+			continue;
+		}
+		if (monotonic_seconds(&now) != 0) {
+			perror("Orologio notifica arresto");
+			return -1;
+		}
+		if (now + 5 > deadline) {
+			fprintf(stderr, "Telegram: tempo per l'avviso di arresto esaurito.\n");
+			return -1;
+		}
+		int64_t message_id = 0;
+		telegram_result_t sent = send_dashboard(api_base, token, chat_id, text,
+							&message_id, &retry_seconds, connection);
+		if (sent == TELEGRAM_ACCEPTED) {
+			return 0;
+		}
+		if (monotonic_seconds(&now) != 0) {
+			perror("Orologio notifica arresto");
+			return -1;
+		}
+		if (connection->retry_after_until <= now) {
+			return -1;
+		}
+	}
+}
+
 static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 			 const char *api_base, const char *token,
-			 const char *chat_id, int64_t authorized_chat_id)
+			 const char *chat_id, int64_t authorized_chat_id,
+			 int control_fd)
 {
 
 	if (validate_sensor_labels() != 0) {
@@ -1472,6 +1583,7 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 		fprintf(stderr, "Intestazione CSV non valida o non ancora disponibile.\n");
 		return -1;
 	}
+	shutdown_control_fd = control_fd;
 
 	csv_reader_t reader = {0};// Struttura per leggere i campioni dal CSV.
 	dashboard_sample_t latest = {0}; // Ultimo campione letto dal CSV.
@@ -1489,10 +1601,29 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 	double next_status_send = -1;  /* Send initial status immediately (< 0 means send on first loop). */
 	telegram_connection_t connection = {0};
 	const char *stop_reason = "errore della dashboard";
+	char daemon_stop = 0;
 	int result = -1;
 
 	while (!stopping) 
 	{
+		if (control_fd >= 0) {
+			int control_status = receive_daemon_stop(control_fd, &daemon_stop);
+			if (control_status < 0) {
+				stop_reason = "comunicazione con il daemon interrotta";
+				goto finish;
+			}
+			if (control_status > 0) {
+				result = 0;
+				stop_reason = daemon_stop == TELEGRAM_STOP_USER ?
+					"raccolta terminata correttamente su richiesta dell'utente (Ctrl+C)" :
+					daemon_stop == TELEGRAM_STOP_COMPLETE ?
+					"raccolta completata" :
+					daemon_stop == TELEGRAM_STOP_SIGNAL ?
+					"raccolta arrestata su richiesta (SIGTERM)" :
+					"raccolta terminata con errore";
+				goto finish;
+			}
+		}
 		int updated; // Indica se ci sono nuovi campioni disponibili.
 		int read_status = read_available_samples(csv, &reader, &latest, &updated);
 		if (read_status != 0) {
@@ -1559,6 +1690,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 				next_status_send = now + retry_seconds;
 			}
 		}
+		if (daemon_control_pending()) {
+			continue;
+		}
 		if (pending && now >= next_send) {
 			char text[DASHBOARD_SIZE];
 			int format_status = format_dashboard(text, sizeof(text), &latest);
@@ -1591,6 +1725,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 				next_send = now + retry_seconds;
 			}
 		}
+		if (daemon_control_pending()) {
+			continue;
+		}
 		if (live_view.pending && now >= live_view.next_send) {
 			char text[DASHBOARD_SIZE];
 			if (format_live_view(text, sizeof(text), live_view.view,
@@ -1618,6 +1755,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 				live_view.next_send = now + retry_seconds;
 			}
 		}
+		if (daemon_control_pending()) {
+			continue;
+		}
 		if (alarm_pending && now >= next_alarm_send) {
 			int64_t alarm_message_id = 0;
 			unsigned int retry_seconds = 5;
@@ -1636,6 +1776,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 				next_alarm_send = now + retry_seconds;
 			}
 		}
+		if (daemon_control_pending()) {
+			continue;
+		}
 		if (now >= next_update_poll) {
 			unsigned int retry_seconds = 5;
 			int update_status = poll_telegram_updates(
@@ -1653,6 +1796,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 			}
 			next_update_poll = now + (update_status == 0 ? 1 : retry_seconds);
 		}
+		if (daemon_control_pending()) {
+			continue;
+		}
 		struct timespec pause = {.tv_sec = 1};
 		nanosleep(&pause, NULL);
 	}
@@ -1661,8 +1807,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 		stopping == SIGTERM ? "richiesta di arresto (SIGTERM)" : "arresto richiesto";
 
 finish:
+	shutdown_control_fd = -1;
 	fprintf(stderr, "Dashboard Telegram disconnessa: %s.\n", stop_reason);
-	if (connection.announced) {
+	if (connection.announced || daemon_stop != 0) {
 		char text[384];
 		if (connection.outage_pending) {
 			snprintf(text, sizeof(text),
@@ -1672,13 +1819,22 @@ finish:
 			snprintf(text, sizeof(text), "🔌 Dashboard Telegram disconnessa: %s.",
 				 stop_reason);
 		}
-		int64_t status_message_id = 0;
-		unsigned int retry_seconds = 5;
-		telegram_result_t status_result = send_dashboard(
-			api_base, token, chat_id, text, &status_message_id,
-			&retry_seconds, &connection);
-		if (status_result != TELEGRAM_ACCEPTED) {
+		int status_result;
+		if (daemon_stop != 0) {
+			status_result = send_shutdown_notification(api_base, token, chat_id,
+								   text, &connection);
+		} else {
+			int64_t status_message_id = 0;
+			unsigned int retry_seconds = 5;
+			status_result = send_dashboard(api_base, token, chat_id, text,
+						       &status_message_id, &retry_seconds,
+						       &connection) == TELEGRAM_ACCEPTED ? 0 : -1;
+		}
+		if (status_result != 0) {
 			fprintf(stderr, "Telegram: impossibile inviare l'avviso di disconnessione.\n");
+			if (daemon_stop != 0) {
+				result = -1;
+			}
 		}
 	}
 	return result;
@@ -1699,9 +1855,21 @@ static int make_alarm_events_path(const char *csv_path, char *path, size_t size)
 
 int main(int argc, char **argv)
 {
-	if (argc != 2) {
+	if (argc != 2 && (argc != 4 || strcmp(argv[2], TELEGRAM_CONTROL_OPTION) != 0)) {
 		fprintf(stderr, "Uso: %s percorso_del_csv\n", argv[0]);
 		return EXIT_FAILURE;
+	}
+	int control_fd = -1;
+	if (argc == 4) {
+		char *end;
+		errno = 0;
+		long value = strtol(argv[3], &end, 10);
+		if (errno != 0 || end == argv[3] || *end != '\0' ||
+		    value < 0 || value > INT_MAX) {
+			fprintf(stderr, "Descrittore di controllo daemon non valido.\n");
+			return EXIT_FAILURE;
+		}
+		control_fd = (int)value;
 	}
 	//Leggi variabili di ambiente
 	const char *token = getenv("TELEGRAM_BOT_TOKEN");
@@ -1744,7 +1912,7 @@ int main(int argc, char **argv)
 	struct sigaction action = {0};
 	action.sa_handler = handle_stop_signal; //Abbina la funzione da chiamare ai segnali di interruzione e terminazione
 	sigemptyset(&action.sa_mask);// Inizializza sa_mask a vuoto
-	int signal_status = sigaction(SIGINT, &action, NULL); //A ogni SIGINT chiama handle_stop_signal
+	int signal_status = control_fd < 0 ? sigaction(SIGINT, &action, NULL) : 0;
 	if (signal_status == 0) {
 		signal_status = sigaction(SIGTERM, &action, NULL); //A ogni SIGTERM chiama handle_stop_signal
 	}
@@ -1762,8 +1930,12 @@ int main(int argc, char **argv)
 		return EXIT_FAILURE;
 	}
 	int result = run_dashboard(csv, events, argv[1], "https://api.telegram.org",
-				   token, chat_id, (int64_t)chat_number);
+				   token, chat_id, (int64_t)chat_number, control_fd);
 	curl_global_cleanup();
+	if (control_fd >= 0 && close(control_fd) != 0) {
+		perror("Chiusura canale daemon");
+		result = -1;
+	}
 	if (fclose(events) != 0) {
 		perror("Chiusura log eventi allarmi");
 		return EXIT_FAILURE;

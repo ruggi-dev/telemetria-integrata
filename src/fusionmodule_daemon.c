@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -15,6 +16,7 @@
 #include "daemon_log.h"
 #include "metrics.h"
 #include "snmp_metrics.h"
+#include "telegram_control.h"
 
 #define PATH_SIZE 4096
 #define ALARM_POLL_SECONDS 3
@@ -59,6 +61,7 @@ typedef struct {
 	FILE *events;
 	int snmp_started;
 	pid_t telegram_monitor_pid;
+	int telegram_control_fd;
 } daemon_resources_t;
 
 typedef struct {
@@ -117,8 +120,9 @@ static int report_error(daemon_log_t *log, const char *stderr_message,
  */
 static void handle_stop_signal(int signal_number)
 {
-	(void)signal_number;
-	stopping = 1;
+	if (!stopping) {
+		stopping = signal_number;
+	}
 }
 
 /**
@@ -903,7 +907,9 @@ static int run_sampling_loop(monitor_t *monitor)
  */
 static int log_stop_reason(daemon_log_t *log, int exit_status)
 {
-	const char *stop_reason = exit_status == EXIT_SUCCESS ? "completato" : "errore";
+	const char *stop_reason = exit_status != EXIT_SUCCESS ? "errore" :
+		stopping == SIGINT ? "interruzione dell'utente (SIGINT)" :
+		stopping == SIGTERM ? "richiesta di arresto (SIGTERM)" : "completato";
 	int log_status = daemon_log_write(log, "Arresto: %s", stop_reason);
 	if (log_status != 0) {
 		fprintf(stderr, "Errore scrittura log\n");
@@ -1132,44 +1138,6 @@ static void print_output_paths(const char *csv_path, const daemon_log_t *log,
  */
 static int release_resources(daemon_resources_t *resources, int exit_status)
 {
-	/* Termina il processo monitor Telegram, se avviato */
-	if (resources->telegram_monitor_pid > 0) {
-		int kill_status = kill(resources->telegram_monitor_pid, SIGTERM);
-		if (kill_status == 0) {
-			/* Aspetta che il processo termini, con timeout di 2 secondi */
-			struct timespec start, now;
-			clock_gettime(CLOCK_MONOTONIC, &start);
-
-			int wait_result = 0;
-			while (wait_result == 0) {
-				pid_t waited = waitpid(resources->telegram_monitor_pid, NULL,
-						       WNOHANG);
-				if (waited == resources->telegram_monitor_pid) {
-					break;
-				}
-				if (waited == -1) {
-					break;
-				}
-
-				/* Controlla timeout */
-				clock_gettime(CLOCK_MONOTONIC, &now);
-				if (now.tv_sec - start.tv_sec >= 2) {
-					/* Timeout: invia SIGKILL */
-					kill(resources->telegram_monitor_pid, SIGKILL);
-					waitpid(resources->telegram_monitor_pid, NULL, 0);
-					break;
-				}
-
-				/* Dormi un po' e riprova */
-				usleep(50000);
-			}
-		}
-		else {
-			perror("Terminazione monitor Telegram");
-		}
-		resources->telegram_monitor_pid = -1;
-	}
-
 	if (resources->events != NULL) {
 		int events_close_status = fclose(resources->events);
 		resources->events = NULL;
@@ -1257,20 +1225,49 @@ static int get_daemon_directory(char *daemon_dir, size_t size)
 static int launch_telegram_monitor(daemon_resources_t *resources,
 				   const char *csv_path, daemon_log_t *log)
 {
+	int control[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, control) != 0) {
+		perror("Canale monitor Telegram");
+		return EXIT_FAILURE;
+	}
+
+	sigset_t blocked, previous_mask;
+	sigemptyset(&blocked);
+	sigaddset(&blocked, SIGINT);
+	if (sigprocmask(SIG_BLOCK, &blocked, &previous_mask) != 0) {
+		perror("Blocco SIGINT");
+		close(control[0]);
+		close(control[1]);
+		return EXIT_FAILURE;
+	}
+
 	pid_t pid = fork();
 	if (pid == -1) {
 		perror("fork() per telegram monitor");
 		daemon_log_write(log, "Errore avvio monitor Telegram: fork fallito");
+		close(control[0]);
+		close(control[1]);
+		if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0) {
+			perror("Ripristino maschera segnali");
+		}
 		return EXIT_FAILURE;
 	}
 
 	if (pid == 0) {
-		/* Processo figlio: lancia telegram-dashboard */
+		close(control[0]);
+		struct sigaction ignore_interrupt = {0};
+		ignore_interrupt.sa_handler = SIG_IGN;
+		sigemptyset(&ignore_interrupt.sa_mask);
+		if (sigaction(SIGINT, &ignore_interrupt, NULL) != 0 ||
+		    sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0) {
+			perror("Configurazione segnali monitor Telegram");
+			_exit(EXIT_FAILURE);
+		}
 		char daemon_dir[PATH_SIZE];
 		int dir_status = get_daemon_directory(daemon_dir, sizeof(daemon_dir));
 		if (dir_status != 0) {
 			perror("get_daemon_directory");
-			exit(EXIT_FAILURE);
+			_exit(EXIT_FAILURE);
 		}
 
 		char telegram_dashboard_path[PATH_SIZE];
@@ -1278,24 +1275,105 @@ static int launch_telegram_monitor(daemon_resources_t *resources,
 				       "%s/telegram-dashboard", daemon_dir);
 		if (path_len < 0 || (size_t)path_len >= sizeof(telegram_dashboard_path)) {
 			fprintf(stderr, "Errore: path telegram-dashboard troppo lungo\n");
-			exit(EXIT_FAILURE);
+			_exit(EXIT_FAILURE);
 		}
 
-		/* Lancia telegram-dashboard con il path assoluto */
-		execl(telegram_dashboard_path, "telegram-dashboard", csv_path, NULL);
+		char control_fd[32];
+		snprintf(control_fd, sizeof(control_fd), "%d", control[1]);
+		execl(telegram_dashboard_path, "telegram-dashboard", csv_path,
+		      TELEGRAM_CONTROL_OPTION, control_fd, NULL);
 
-		/* Se exec fallisce, prova nel PATH come fallback */
-		execlp("telegram-dashboard", "telegram-dashboard", csv_path, NULL);
+		execlp("telegram-dashboard", "telegram-dashboard", csv_path,
+		       TELEGRAM_CONTROL_OPTION, control_fd, NULL);
 
-		/* Se exec fallisce, il processo figlio esce con exit code 127 */
 		perror("exec telegram-dashboard");
-		exit(EXIT_FAILURE);
+		_exit(EXIT_FAILURE);
 	}
 
-	/* Processo padre: salva il PID e continua */
+	close(control[1]);
 	resources->telegram_monitor_pid = pid;
-	daemon_log_write(log, "Monitor Telegram avviato (PID: %d)", pid);
+	resources->telegram_control_fd = control[0];
+	if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0) {
+		perror("Ripristino maschera segnali");
+		return EXIT_FAILURE;
+	}
+	if (daemon_log_write(log, "Monitor Telegram avviato (PID: %d)", pid) != 0) {
+		fprintf(stderr, "Errore scrittura log monitor Telegram.\n");
+		return EXIT_FAILURE;
+	}
 	return EXIT_SUCCESS;
+}
+
+static int stop_telegram_monitor(daemon_resources_t *resources, int exit_status)
+{
+	if (resources->telegram_monitor_pid <= 0) {
+		return exit_status;
+	}
+
+	char reason = exit_status != EXIT_SUCCESS ? TELEGRAM_STOP_ERROR :
+		stopping == SIGINT ? TELEGRAM_STOP_USER :
+		stopping == SIGTERM ? TELEGRAM_STOP_SIGNAL : TELEGRAM_STOP_COMPLETE;
+	ssize_t sent = send(resources->telegram_control_fd, &reason, 1, MSG_NOSIGNAL);
+	if (sent != 1) {
+		perror("Notifica arresto monitor Telegram");
+		exit_status = EXIT_FAILURE;
+	}
+	if (close(resources->telegram_control_fd) != 0) {
+		perror("Chiusura canale monitor Telegram");
+		exit_status = EXIT_FAILURE;
+	}
+	resources->telegram_control_fd = -1;
+
+	struct timespec start, now;
+	int have_clock = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
+	if (!have_clock) {
+		perror("Orologio arresto monitor Telegram");
+	}
+	int child_status = 0;
+	pid_t waited = 0;
+	while (have_clock && waited == 0) {
+		waited = waitpid(resources->telegram_monitor_pid, &child_status, WNOHANG);
+		if (waited < 0 && errno == EINTR) {
+			waited = 0;
+			continue;
+		}
+		if (waited != 0) {
+			break;
+		}
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+			perror("Orologio arresto monitor Telegram");
+			have_clock = 0;
+			break;
+		}
+		if (seconds_between(&start, &now) >= TELEGRAM_SHUTDOWN_WAIT_SECONDS) {
+			fprintf(stderr, "Tempo di arresto del monitor Telegram scaduto.\n");
+			break;
+		}
+		struct timespec pause = {.tv_nsec = 50000000};
+		int sleep_status = nanosleep(&pause, NULL);
+		if (sleep_status != 0 && errno != EINTR) {
+			perror("Attesa monitor Telegram");
+			break;
+		}
+	}
+	if (waited == 0) {
+		if (kill(resources->telegram_monitor_pid, SIGKILL) != 0 && errno != ESRCH) {
+			perror("Terminazione monitor Telegram");
+		}
+		do {
+			waited = waitpid(resources->telegram_monitor_pid, &child_status, 0);
+		} while (waited < 0 && errno == EINTR);
+		exit_status = EXIT_FAILURE;
+	}
+	if (waited < 0) {
+		perror("Attesa monitor Telegram");
+		exit_status = EXIT_FAILURE;
+	} else if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+		fprintf(stderr, "Monitor Telegram terminato senza confermare l'arresto.\n");
+		exit_status = EXIT_FAILURE;
+	}
+	resources->telegram_monitor_pid = -1;
+	return exit_status;
 }
 
 /**
@@ -1305,7 +1383,8 @@ static int launch_telegram_monitor(daemon_resources_t *resources,
 static int finish_program(daemon_resources_t *resources, int exit_status)
 {
 	int released_status = release_resources(resources, exit_status);
-	return close_log_file(resources->log, released_status);
+	int closed_status = close_log_file(resources->log, released_status);
+	return stop_telegram_monitor(resources, closed_status);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1479,7 +1558,8 @@ int main(int argc, char **argv)
 	}
 	daemon_resources_t resources = {
 		.log = &log,
-		.telegram_monitor_pid = -1
+		.telegram_monitor_pid = -1,
+		.telegram_control_fd = -1
 	};
 
 	char default_csv_path[sizeof(log.filepath)];

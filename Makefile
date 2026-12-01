@@ -26,18 +26,18 @@ test: $(FUSION_TEST_TARGET)
 $(BUILD_DIR):
 	mkdir -p $@
 
-$(DAEMON_TARGET): src/fusionmodule_daemon.c src/cli.c src/metrics.c src/daemon_log.c src/snmp_metrics.c src/snmp_oid.c include/cli.h include/metrics.h include/daemon_log.h include/snmp_metrics.h include/snmp_oid.h include/fusion_sensors.h | $(BUILD_DIR)
+$(DAEMON_TARGET): src/fusionmodule_daemon.c src/cli.c src/metrics.c src/daemon_log.c src/snmp_metrics.c src/snmp_oid.c include/cli.h include/metrics.h include/daemon_log.h include/snmp_metrics.h include/snmp_oid.h include/fusion_sensors.h include/telegram_control.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(NETSNMP_CFLAGS) $(LDFLAGS) \
 		-o $@ src/fusionmodule_daemon.c src/cli.c src/metrics.c src/daemon_log.c src/snmp_metrics.c src/snmp_oid.c $(LDLIBS) $(NETSNMP_LIBS)
 
-$(FUSION_TEST_TARGET): tests/test_fusionmodule.c src/fusionmodule_daemon.c src/cli.c src/snmp_metrics.c src/metrics.c src/daemon_log.c src/snmp_oid.c include/cli.h include/metrics.h include/daemon_log.h include/snmp_metrics.h include/snmp_oid.h include/fusion_sensors.h | $(BUILD_DIR)
+$(FUSION_TEST_TARGET): tests/test_fusionmodule.c src/fusionmodule_daemon.c src/cli.c src/snmp_metrics.c src/metrics.c src/daemon_log.c src/snmp_oid.c include/cli.h include/metrics.h include/daemon_log.h include/snmp_metrics.h include/snmp_oid.h include/fusion_sensors.h include/telegram_control.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(NETSNMP_CFLAGS) $(LDFLAGS) \
 		-o $@ tests/test_fusionmodule.c src/cli.c src/metrics.c src/daemon_log.c src/snmp_oid.c $(LDLIBS) $(NETSNMP_LIBS)
 
-$(TELEGRAM_TARGET): src/telegram_dashboard.c include/fusion_sensors.h | $(BUILD_DIR)
+$(TELEGRAM_TARGET): src/telegram_dashboard.c include/fusion_sensors.h include/telegram_control.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ src/telegram_dashboard.c $(LDLIBS) -lcurl -ljson-c
 
-$(TELEGRAM_TEST_TARGET): tests/test_telegram_dashboard.c src/telegram_dashboard.c include/fusion_sensors.h | $(BUILD_DIR)
+$(TELEGRAM_TEST_TARGET): tests/test_telegram_dashboard.c src/telegram_dashboard.c include/fusion_sensors.h include/telegram_control.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_telegram_dashboard.c $(LDLIBS) -lcurl -ljson-c
 
 clean:

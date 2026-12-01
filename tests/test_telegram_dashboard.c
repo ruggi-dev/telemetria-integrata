@@ -581,10 +581,14 @@ static void test_http_send_and_edit(void)
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-static void serve_rate_limit(int listener, unsigned int delay)
+static void serve_rate_limit(int listener, unsigned int delay, int control_fd)
 {
 	int client = accept(listener, NULL, NULL);
 	CHECK(client >= 0);
+	if (control_fd >= 0) {
+		char reason = TELEGRAM_STOP_USER;
+		CHECK(send(control_fd, &reason, 1, MSG_NOSIGNAL) == 1);
+	}
 	char request[16384] = {0};
 	size_t used = 0;
 	ssize_t bytes = recv(client, request, sizeof(request) - 1, 0);
@@ -592,6 +596,8 @@ static void serve_rate_limit(int listener, unsigned int delay)
 		used += (size_t)bytes;
 		request[used] = '\0';
 		char *body = strstr(request, "\r\n\r\n");
+		if (body != NULL && strncmp(request, "GET ", 4) == 0)
+			break;
 		char *content_length = strstr(request, "Content-Length:");
 		if (body != NULL && content_length != NULL &&
 		    used >= (size_t)(body + 4 - request) +
@@ -623,7 +629,7 @@ static void test_rate_limit_blocks_all_requests(void)
 	CHECK(child >= 0);
 	if (child == 0) {
 		alarm(10);
-		serve_rate_limit(listener, 30);
+		serve_rate_limit(listener, 30, -1);
 		struct pollfd event = {.fd = listener, .events = POLLIN};
 		CHECK(poll(&event, 1, 1000) == 0);
 		CHECK(close(listener) == 0);
@@ -651,6 +657,83 @@ static void test_rate_limit_blocks_all_requests(void)
 				    &retry_seconds, &connection, &latest, 0,
 				    &live_view, &delivery, 0) == -1);
 	curl_global_cleanup();
+	CHECK(close(listener) == 0);
+	int status;
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_shutdown_notification_rate_limit(void)
+{
+	struct sockaddr_in address;
+	int listener = open_test_listener(&address);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		alarm(10);
+		serve_rate_limit(listener, 1, -1);
+		serve_test_request(listener, 0, "arresto volontario");
+		CHECK(close(listener) == 0);
+		_exit(0);
+	}
+	CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+	char base[64];
+	CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+		       ntohs(address.sin_port)) > 0);
+	telegram_connection_t connection = {0};
+	CHECK(send_shutdown_notification(base, "TEST", "123", "arresto volontario",
+					 &connection) == 0);
+	double now;
+	CHECK(monotonic_seconds(&now) == 0);
+	connection.retry_after_until = now + 30;
+	CHECK(send_shutdown_notification(base, "TEST", "123", "non inviare",
+					 &connection) == -1);
+	curl_global_cleanup();
+	CHECK(close(listener) == 0);
+	int status;
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_shutdown_during_rate_limited_updates(void)
+{
+	int control[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+	struct sockaddr_in address;
+	int listener = open_test_listener(&address);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		close(control[1]);
+		alarm(10);
+		serve_rate_limit(listener, 30, control[0]);
+		struct pollfd event = {.fd = listener, .events = POLLIN};
+		CHECK(poll(&event, 1, 1000) == 0);
+		CHECK(close(control[0]) == 0);
+		CHECK(close(listener) == 0);
+		_exit(0);
+	}
+	CHECK(close(control[0]) == 0);
+	CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+	char base[64];
+	CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+		       ntohs(address.sin_port)) > 0);
+	shutdown_control_fd = control[1];
+	telegram_connection_t connection = {0};
+	int64_t offset = 0;
+	unsigned int retry_seconds = 5;
+	dashboard_sample_t latest = {0};
+	live_view_t live_view = {0};
+	history_delivery_t history = {0};
+	CHECK(poll_telegram_updates(base, "TEST", "123", 123, "unused", &offset,
+				    &retry_seconds, &connection, &latest, 0,
+				    &live_view, &history, 0) == -1);
+	CHECK(retry_seconds == 30 && connection.retry_after_until > 0);
+	CHECK(send_shutdown_notification(base, "TEST", "123", "non inviare",
+					 &connection) == -1);
+	shutdown_control_fd = -1;
+	curl_global_cleanup();
+	CHECK(close(control[1]) == 0);
 	CHECK(close(listener) == 0);
 	int status;
 	CHECK(waitpid(child, &status, 0) == child);
@@ -690,7 +773,7 @@ static void test_long_history_resumes_after_rate_limit(void)
 	if (child == 0) {
 		alarm(15);
 		serve_test_request(listener, 0, "#46000");
-		serve_rate_limit(listener, 1);
+		serve_rate_limit(listener, 1, -1);
 		serve_test_request(listener, 0, "#46009");
 		CHECK(close(listener) == 0);
 		_exit(0);
@@ -763,7 +846,7 @@ static void test_dashboard_lifecycle(void)
 		CHECK(events_reader != NULL);
 		CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
 		int result = run_dashboard(reader, events_reader, path, base,
-					   "TEST", "123", 123);
+					   "TEST", "123", 123, -1);
 		curl_global_cleanup();
 		CHECK(fclose(events_reader) == 0);
 		CHECK(fclose(reader) == 0);
@@ -803,6 +886,61 @@ static void test_dashboard_lifecycle(void)
 	CHECK(unlink(events_path) == 0);
 }
 
+static void test_managed_dashboard_shutdown(void)
+{
+	const char reasons[] = {TELEGRAM_STOP_USER, TELEGRAM_STOP_ERROR};
+	const char *messages[] = {
+		"raccolta terminata correttamente su richiesta dell'utente (Ctrl+C)",
+		"raccolta terminata con errore"
+	};
+	for (size_t i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
+		FILE *writer = tmpfile();
+		CHECK(writer != NULL);
+		CHECK(fputs("\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n",
+			    writer) != EOF);
+		CHECK(fflush(writer) == 0);
+		CHECK(fseek(writer, 0, SEEK_SET) == 0);
+		int control[2];
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+		struct sockaddr_in address;
+		int listener = open_test_listener(&address);
+		char base[64];
+		CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+			       ntohs(address.sin_port)) > 0);
+		pid_t child = fork();
+		CHECK(child >= 0);
+		if (child == 0) {
+			alarm(15);
+			close(control[0]);
+			struct sigaction ignore = {0};
+			ignore.sa_handler = SIG_IGN;
+			sigemptyset(&ignore.sa_mask);
+			CHECK(sigaction(SIGINT, &ignore, NULL) == 0);
+			FILE *events = tmpfile();
+			CHECK(events != NULL);
+			CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+			int result = run_dashboard(writer, events, "unused", base,
+						   "TEST", "123", 123, control[1]);
+			curl_global_cleanup();
+			CHECK(fclose(events) == 0);
+			CHECK(close(control[1]) == 0);
+			_exit(result == 0 ? 0 : 1);
+		}
+		CHECK(close(control[1]) == 0);
+		serve_test_request(listener, 0, "Connessione Telegram riuscita.");
+		CHECK(kill(child, SIGINT) == 0);
+		int status;
+		CHECK(waitpid(child, &status, WNOHANG) == 0);
+		CHECK(send(control[0], &reasons[i], 1, MSG_NOSIGNAL) == 1);
+		CHECK(close(control[0]) == 0);
+		serve_test_request(listener, 0, messages[i]);
+		CHECK(waitpid(child, &status, 0) == child);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		CHECK(close(listener) == 0);
+		CHECK(fclose(writer) == 0);
+	}
+}
+
 static void test_dashboard_failure_notification(void)
 {
 	char path[] = "/tmp/telegram-failure-test-XXXXXX";
@@ -828,7 +966,7 @@ static void test_dashboard_failure_notification(void)
 		FILE *events = tmpfile();
 		CHECK(reader != NULL && events != NULL);
 		CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
-		int result = run_dashboard(reader, events, path, base, "TEST", "123", 123);
+		int result = run_dashboard(reader, events, path, base, "TEST", "123", 123, -1);
 		curl_global_cleanup();
 		CHECK(fclose(events) == 0);
 		CHECK(fclose(reader) == 0);
@@ -861,8 +999,11 @@ int main(void)
 	test_live_commands();
 	test_http_send_and_edit();
 	test_rate_limit_blocks_all_requests();
+	test_shutdown_notification_rate_limit();
+	test_shutdown_during_rate_limited_updates();
 	test_long_history_resumes_after_rate_limit();
 	test_dashboard_lifecycle();
+	test_managed_dashboard_shutdown();
 	test_dashboard_failure_notification();
 	puts("Tutti i test della dashboard Telegram sono stati superati.");
 	return EXIT_SUCCESS;

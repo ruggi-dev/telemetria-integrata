@@ -501,6 +501,77 @@ static void test_monitor_setup_errors(void)
 	CHECK(daemon_log_close(&log) == 0);
 }
 
+static void test_coordinated_shutdown(void)
+{
+	char path[] = "/tmp/fusionmodule-shutdown-XXXXXX";
+	int file_fd = mkstemp(path);
+	CHECK(file_fd >= 0);
+	FILE *csv = fdopen(file_fd, "w");
+	CHECK(csv != NULL);
+	CHECK(fputs("campione finale\n", csv) != EOF);
+	FILE *log_file = tmpfile();
+	CHECK(log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	int control[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		close(control[0]);
+		alarm(10);
+		char reason;
+		CHECK(recv(control[1], &reason, 1, 0) == 1);
+		CHECK(reason == TELEGRAM_STOP_USER);
+		FILE *reader = fopen(path, "r");
+		CHECK(reader != NULL);
+		char line[64];
+		CHECK(fgets(line, sizeof(line), reader) != NULL);
+		CHECK(strcmp(line, "campione finale\n") == 0);
+		CHECK(fclose(reader) == 0);
+		sleep(3);
+		CHECK(close(control[1]) == 0);
+		_exit(0);
+	}
+	CHECK(close(control[1]) == 0);
+	daemon_resources_t resources = {
+		.log = &log, .csv = csv, .telegram_monitor_pid = child,
+		.telegram_control_fd = control[0]
+	};
+	struct timespec start, end;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	stopping = SIGINT;
+	CHECK(finish_program(&resources, EXIT_SUCCESS) == EXIT_SUCCESS);
+	stopping = 0;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+	CHECK(seconds_between(&start, &end) >= 3);
+	CHECK(unlink(path) == 0);
+}
+
+static void test_telegram_shutdown_failure(void)
+{
+	const int statuses[] = {EXIT_SUCCESS, EXIT_FAILURE};
+	const char reasons[] = {TELEGRAM_STOP_COMPLETE, TELEGRAM_STOP_ERROR};
+	for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+		int control[2];
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+		pid_t child = fork();
+		CHECK(child >= 0);
+		if (child == 0) {
+			close(control[0]);
+			char reason;
+			CHECK(recv(control[1], &reason, 1, 0) == 1);
+			CHECK(reason == reasons[i]);
+			CHECK(close(control[1]) == 0);
+			_exit(1);
+		}
+		CHECK(close(control[1]) == 0);
+		daemon_resources_t resources = {
+			.telegram_monitor_pid = child, .telegram_control_fd = control[0]
+		};
+		CHECK(stop_telegram_monitor(&resources, statuses[i]) == EXIT_FAILURE);
+	}
+}
+
 static void test_snmp_priv_protocols(void)
 {
 	const char *protocols[] = {"AES-192", "AES-256"};
@@ -633,6 +704,8 @@ int main(void)
 	test_command_options();
 	test_advance_deadline();
 	test_monitor_setup_errors();
+	test_coordinated_shutdown();
+	test_telegram_shutdown_failure();
 	test_snmp_priv_protocols();
 	test_snmp_timeout();
 	puts("Tutti i test fusionmodule sono stati superati.");
