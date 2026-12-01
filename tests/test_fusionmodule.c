@@ -3,6 +3,7 @@
 #undef main
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
+#include <net-snmp/library/scapi.h>
 static int test_synch_response(netsnmp_session *session, netsnmp_pdu *request,
 			       netsnmp_pdu **response);
 #define snmp_synch_response test_synch_response
@@ -500,6 +501,27 @@ static void test_monitor_setup_errors(void)
 	CHECK(daemon_log_close(&log) == 0);
 }
 
+static void test_snmp_priv_protocols(void)
+{
+	const char *protocols[] = {"AES-192", "AES-256"};
+	oid *expected_oids[] = {usmAES192PrivProtocol, usmAES256PrivProtocol};
+	size_t expected_lengths[] = {
+		sizeof(usmAES192PrivProtocol) / sizeof(oid),
+		sizeof(usmAES256PrivProtocol) / sizeof(oid)
+	};
+
+	for (size_t i = 0; i < sizeof(protocols) / sizeof(protocols[0]); i++) {
+		size_t oid_len = 0;
+		oid *protocol_oid = get_priv_proto_oid(protocols[i], &oid_len);
+		const netsnmp_priv_alg_info *algorithm =
+			sc_get_priv_alg_byoid(protocol_oid, oid_len);
+		const netsnmp_priv_alg_info *expected =
+			sc_get_priv_alg_byoid(expected_oids[i], expected_lengths[i]);
+		CHECK(expected != NULL);
+		CHECK(algorithm == expected);
+	}
+}
+
 static void test_snmp_timeout(void)
 {
 	int sink = socket(AF_INET, SOCK_DGRAM, 0);
@@ -611,6 +633,7 @@ int main(void)
 	test_command_options();
 	test_advance_deadline();
 	test_monitor_setup_errors();
+	test_snmp_priv_protocols();
 	test_snmp_timeout();
 	puts("Tutti i test fusionmodule sono stati superati.");
 	return EXIT_SUCCESS;

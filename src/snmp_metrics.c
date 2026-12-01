@@ -778,11 +778,11 @@ static oid *get_priv_proto_oid(const char *proto, size_t *oid_len)
 		return usmAESPrivProtocol;
 	}
 	if (strcmp(proto, "AES-192") == 0) {
-		*oid_len = USM_PRIV_PROTO_AES_LEN;
+		*oid_len = sizeof(usmAES192PrivProtocol) / sizeof(oid);
 		return usmAES192PrivProtocol;
 	}
 	if (strcmp(proto, "AES-256") == 0) {
-		*oid_len = USM_PRIV_PROTO_AES_LEN;
+		*oid_len = sizeof(usmAES256PrivProtocol) / sizeof(oid);
 		return usmAES256PrivProtocol;
 	}
 	
