@@ -970,7 +970,7 @@ static void print_usage(const char *program)
 	       "SNMP v3 (variabili d'ambiente obbligatorie):\n"
 	       "  ECC800_SNMP_USER         Username per autenticazione SNMP v3\n"
 	       "  ECC800_SNMP_SEC_LEVEL    Livello di sicurezza (noAuthNoPriv, authNoPriv, authPriv)\n"
-	       "  ECC800_SNMP_AUTH_PROTO   Protocollo autenticazione (MD5, SHA, SHA-1)\n"
+	       "  ECC800_SNMP_AUTH_PROTO   Protocollo autenticazione (MD5, SHA, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512)\n"
 	       "  ECC800_SNMP_AUTH_PASS    Password di autenticazione\n"
 	       "  ECC800_SNMP_PRIV_PROTO   Protocollo encryption (DES, AES, AES-128, AES-192, AES-256)\n"
 	       "  ECC800_SNMP_PRIV_PASS    Password di encryption\n"

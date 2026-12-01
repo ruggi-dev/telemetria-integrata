@@ -671,7 +671,7 @@ static int parse_all_oids(void)
 /**
  * Converte il nome testuale del protocollo di autenticazione SNMP v3
  * nell'OID corrispondente di Net-SNMP.
- * @param proto Nome del protocollo (es. "MD5", "SHA", "SHA-1")
+ * @param proto Nome del protocollo (es. "MD5", "SHA", "SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512")
  * @return Puntatore all'OID, oppure NULL se protocollo non riconosciuto.
  */
 static oid *get_auth_proto_oid(const char *proto, size_t *oid_len)
@@ -688,9 +688,25 @@ static oid *get_auth_proto_oid(const char *proto, size_t *oid_len)
 		*oid_len = USM_AUTH_PROTO_SHA_LEN;
 		return usmHMACSHA1AuthProtocol;
 	}
+	if (strcmp(proto, "SHA-224") == 0 || strcmp(proto, "SHA224") == 0) {
+		*oid_len = 10;
+		return usmHMAC128SHA224AuthProtocol;
+	}
+	if (strcmp(proto, "SHA-256") == 0 || strcmp(proto, "SHA256") == 0) {
+		*oid_len = 10;
+		return usmHMAC192SHA256AuthProtocol;
+	}
+	if (strcmp(proto, "SHA-384") == 0 || strcmp(proto, "SHA384") == 0) {
+		*oid_len = 10;
+		return usmHMAC256SHA384AuthProtocol;
+	}
+	if (strcmp(proto, "SHA-512") == 0 || strcmp(proto, "SHA512") == 0) {
+		*oid_len = 10;
+		return usmHMAC384SHA512AuthProtocol;
+	}
 	
 	fprintf(stderr, "Protocollo di autenticazione non riconosciuto: %s\n", proto);
-	fprintf(stderr, "Protocolli supportati: MD5, SHA, SHA-1\n");
+	fprintf(stderr, "Protocolli supportati: MD5, SHA, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512\n");
 	return NULL;
 }
 
