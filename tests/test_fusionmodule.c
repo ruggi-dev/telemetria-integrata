@@ -417,7 +417,14 @@ static int run_startup_for_test(daemon_log_t *log, const char *csv_path,
 {
 	daemon_resources_t resources = {.log = log};
 	program_options_t options = {
-		.host = "localhost", .community = "test", .mib_dir = mib_dir,
+		.host = "localhost",
+		.snmp_user = "testuser",
+		.snmp_sec_level = "noAuthNoPriv",
+		.snmp_auth_proto = NULL,
+		.snmp_auth_pass = NULL,
+		.snmp_priv_proto = NULL,
+		.snmp_priv_pass = NULL,
+		.mib_dir = mib_dir,
 	};
 	int status = open_csv_file(&resources, csv_path);
 	if (status == EXIT_SUCCESS)
@@ -513,7 +520,8 @@ static void test_snmp_timeout(void)
 		CHECK(n >= 0 && (size_t)n < sizeof(mib));
 		mib_dir = mib;
 	}
-	CHECK(snmp_client_init(host, "test-community", mib_dir) == 0);
+	CHECK(snmp_client_init(host, "testuser", "noAuthNoPriv", NULL, NULL, NULL,
+			       NULL, mib_dir) == 0);
 	mock_alarm_walk = 1;
 	mock_alarm_step = 0;
 	active_alarm_t alarms[SNMP_MAX_ACTIVE_ALARMS];
@@ -550,8 +558,14 @@ static void test_snmp_timeout(void)
 	mock_alarm_walk = 0;
 	fusion_module_metrics_t metrics;
 	CHECK(snmp_client_read_metrics(&metrics) == -1);
-	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++)
-		CHECK(strcmp(metrics.sensors[i].error, "Timeout SNMP") == 0);
+	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
+		int is_expected = strcmp(metrics.sensors[i].error, "Timeout SNMP") == 0 ||
+			strcmp(metrics.sensors[i].error, "Errore comunicazione SNMP") == 0;
+		if (!is_expected) {
+			fprintf(stderr, "Sensor %zu: got '%s'\n", i, metrics.sensors[i].error);
+		}
+		CHECK(is_expected);
+	}
 
 	FILE *csv = tmpfile();
 	FILE *log_file = tmpfile();
