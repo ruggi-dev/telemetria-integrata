@@ -54,6 +54,10 @@ static oid_path_t alarm_level_column;
 static oid_path_t alarm_time_column;
 static oid_path_t alarm_position_column;
 
+/* Forward declarations for protocol conversion functions. */
+static oid *get_auth_proto_oid(const char *proto, size_t *oid_len);
+static oid *get_priv_proto_oid(const char *proto, size_t *oid_len);
+
 /* ------------------------------------------------------------------ */
 /* Funzioni di supporto                                                */
 /* ------------------------------------------------------------------ */
@@ -680,16 +684,14 @@ int validate_snmp_auth_protocol(const char *proto)
 		return -1;
 	}
 
-	if (strcmp(proto, "MD5") == 0) {
-		return 0;
+	size_t oid_len = 0;
+	oid *auth_oid = get_auth_proto_oid(proto, &oid_len);
+	if (auth_oid == NULL) {
+		fprintf(stderr, "Protocollo di autenticazione non riconosciuto: %s\n", proto);
+		fprintf(stderr, "Protocolli supportati (da Net-SNMP): MD5, SHA, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512\n");
+		return -1;
 	}
-	if (strcmp(proto, "SHA") == 0 || strcmp(proto, "SHA-1") == 0) {
-		return 0;
-	}
-	
-	fprintf(stderr, "Protocollo di autenticazione non riconosciuto: %s\n", proto);
-	fprintf(stderr, "Protocolli supportati (da Net-SNMP): MD5, SHA, SHA-1\n");
-	return -1;
+	return 0;
 }
 
 /**
@@ -703,22 +705,14 @@ int validate_snmp_priv_protocol(const char *proto)
 		return -1;
 	}
 
-	if (strcmp(proto, "DES") == 0) {
-		return 0;
+	size_t oid_len = 0;
+	oid *priv_oid = get_priv_proto_oid(proto, &oid_len);
+	if (priv_oid == NULL) {
+		fprintf(stderr, "Protocollo di encryption non riconosciuto: %s\n", proto);
+		fprintf(stderr, "Protocolli supportati (da Net-SNMP): DES, AES, AES-128, AES-192, AES-256\n");
+		return -1;
 	}
-	if (strcmp(proto, "AES") == 0 || strcmp(proto, "AES-128") == 0) {
-		return 0;
-	}
-	if (strcmp(proto, "AES-192") == 0) {
-		return 0;
-	}
-	if (strcmp(proto, "AES-256") == 0) {
-		return 0;
-	}
-
-	fprintf(stderr, "Protocollo di encryption non riconosciuto: %s\n", proto);
-	fprintf(stderr, "Protocolli supportati (da Net-SNMP): DES, AES, AES-128, AES-192, AES-256\n");
-	return -1;
+	return 0;
 }
 
 /**
