@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # --- Valori predefiniti (usati automaticamente se lanciato senza argomenti) ---
-HOST="172.29.2.30"
+HOST="${ECC_HOST:-}"
 COMMUNITY="${ECC_COMMUNITY:-}"
 MIB_DIR="$HOME/MIB"
 GROUP="all"
@@ -18,7 +18,7 @@ Interroga i sensori Huawei FusionModule800 (ECC800) via SNMPv2c.
 Se avviato senza argomenti, interroga tutti i 24 sensori usando i valori predefiniti.
 
 Opzioni:
-  -H <host>       Indirizzo IP del controller ECC800 (default: $HOST)
+  -H <host>       Indirizzo IP del controller ECC800 (default: ECC_HOST)
   -c <community>  Community SNMPv2c (in alternativa a ECC_COMMUNITY)
   -M <dir>        Cartella contenente i file MIB (default: $MIB_DIR)
   -g <gruppo>     Categoria sensori: all | cooling | env | power | security (default: $GROUP)
@@ -54,6 +54,11 @@ while getopts ":H:c:M:g:t:nCh" opt; do
 done
 
 # --- Controlli preliminari ---
+if [[ -z "$HOST" ]]; then
+  echo "Errore: imposta ECC_HOST o usa -H." >&2
+  exit 1
+fi
+
 if [[ -z "$COMMUNITY" ]]; then
   echo "Errore: imposta ECC_COMMUNITY o usa -c." >&2
   exit 1

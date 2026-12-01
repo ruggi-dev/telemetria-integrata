@@ -29,7 +29,13 @@ typedef struct {
 	snmp_metric_t sensors[FUSION_SENSOR_COUNT];
 } fusion_module_metrics_t;
 
-int snmp_client_init(const char *host, const char *community,
+int snmp_client_init(const char *host,
+		     const char *snmp_user,
+		     const char *snmp_sec_level,
+		     const char *snmp_auth_proto,
+		     const char *snmp_auth_pass,
+		     const char *snmp_priv_proto,
+		     const char *snmp_priv_pass,
 		     const char *mib_dir);
 /* Always fills all sensor names and errors, including on request failure. */
 int snmp_client_read_metrics(fusion_module_metrics_t *metrics);

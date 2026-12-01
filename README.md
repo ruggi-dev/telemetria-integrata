@@ -50,14 +50,14 @@ compilati vengono collocati in `build/`.
 
 ## Avvio
 
-Per la raccolta integrata, impostare `ECC_COMMUNITY` nell'ambiente e avviare:
+Per la raccolta integrata, impostare `ECC_HOST` (IP della centralina) e `ECC_COMMUNITY` nell'ambiente e avviare:
 
 ```bash
 ./build/fusionmodule-daemon
 ```
 
 Il processo rimane in primo piano e termina con `Ctrl+C` o `SIGTERM`.
-Il valore predefinito dell'host è `172.29.2.30`; `-H` lo modifica,
+L'host è letto da `ECC_HOST`; `-H` ha la precedenza,
 `-M` seleziona la directory MIB (predefinita `$HOME/MIB`) e `-o`
 seleziona un **nuovo** file CSV. Un file CSV già esistente non viene
 sovrascritto. `-h` mostra l'aiuto. Sono disponibili anche:
@@ -96,6 +96,13 @@ non è disponibile, `timestamp` e descrizione indicano `non disponibile`.
 Per `RIENTRATO`, `timestamp` è l'ora in cui il daemon ha rilevato il rientro,
 mentre la descrizione conserva l'ora di inizio dell'allarme.
 Il CSV è la sorgente dello storico consultabile da Telegram.
+
+L'orologio dell'ECC800 è avanti di circa 6 h 58 min rispetto al PC (fuso
+UTC+8 contro UTC+1, con ~2 min di scarto). Il daemon sottrae questo offset
+dall'ora degli allarmi, quindi CSV e Telegram mostrano l'ora locale del PC
+(la voce `ora ECC800` è già convertita). Per cambiarlo, imposta
+`ECC_CLOCK_OFFSET_SECONDS` (secondi da sommare all'ora ECC800; `0` la lascia
+invariata). I CSV già registrati conservano l'ora originale dell'ECC800.
 
 Gli allarmi attivi dell'ECC800 vengono rilevati con una scansione `GETNEXT`
 della colonna `hwActiveAlarmText` ogni tre secondi circa, indipendentemente

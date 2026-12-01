@@ -8,35 +8,49 @@
 #include <time.h>
 #include <unistd.h>
 
-int daemon_log_open(daemon_log_t *log)
+/**
+ * Formatta l'ora locale corrente secondo il formato strftime indicato.
+ * @return 0 se riesce, -1 dopo aver stampato l'errore.
+ */
+static int format_local_now(char *buffer, size_t size, const char *format)
 {
-	if (log == NULL) {
-		errno = EINVAL;
-		return -1;
-	}
-	if (mkdir("output", 0755) != 0 && errno != EEXIST) {
-		perror("output");
-		return -1;
-	}
-
 	time_t now = time(NULL);
 	if (now == (time_t)-1) {
 		perror("time");
 		return -1;
 	}
 
-	struct tm *local_time = localtime(&now);
-	if (local_time == NULL) {
+	struct tm local_time;
+	struct tm *local_result = localtime_r(&now, &local_time);
+	if (local_result == NULL) {
 		perror("localtime");
 		return -1;
 	}
 
-	int written =
-		strftime(log->filepath, sizeof(log->filepath),
-			 "output/fusionmodule-daemon_%Y-%m-%d_%H-%M-%S_XXXXXX.log",
-			 local_time);
-	if (written == 0) {
+	size_t formatted_length = strftime(buffer, size, format, &local_time);
+	if (formatted_length == 0) {
 		fprintf(stderr, "Errore formattazione timestamp\n");
+		return -1;
+	}
+	return 0;
+}
+
+int daemon_log_open(daemon_log_t *log)
+{
+	if (log == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	int mkdir_status = mkdir("output", 0755);
+	if (mkdir_status != 0 && errno != EEXIST) {
+		perror("output");
+		return -1;
+	}
+
+	/* Le X finali sono sostituite da mkstemps con un suffisso univoco. */
+	int name_status = format_local_now(log->filepath, sizeof(log->filepath),
+					   "output/fusionmodule-daemon_%Y-%m-%d_%H-%M-%S_XXXXXX.log");
+	if (name_status != 0) {
 		return -1;
 	}
 
@@ -63,40 +77,32 @@ int daemon_log_write(daemon_log_t *log, const char *format, ...)
 		return -1;
 	}
 
-	time_t now = time(NULL);
-	if (now == (time_t)-1) {
-		perror("time");
-		return -1;
-	}
-
-	struct tm *local_time = localtime(&now);
-	if (local_time == NULL) {
-		perror("localtime");
-		return -1;
-	}
-
 	char timestamp[32];
-	if (strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S",
-		     local_time) == 0) {
-		fprintf(stderr, "Errore formattazione timestamp\n");
+	int timestamp_status = format_local_now(timestamp, sizeof(timestamp),
+						"%Y-%m-%d %H:%M:%S");
+	if (timestamp_status != 0) {
 		return -1;
 	}
 
-	if (fprintf(log->file, "[%s] ", timestamp) < 0) {
+	int prefix_length = fprintf(log->file, "[%s] ", timestamp);
+	if (prefix_length < 0) {
 		perror("fprintf");
 		return -1;
 	}
 
 	va_list args;
 	va_start(args, format);
-	if (vfprintf(log->file, format, args) < 0) {
+	int message_length = vfprintf(log->file, format, args);
+	if (message_length < 0) {
 		va_end(args);
 		perror("vfprintf");
 		return -1;
 	}
 	va_end(args);
 
-	if (fputc('\n', log->file) == EOF || fflush(log->file) != 0) {
+	int newline_result = fputc('\n', log->file);
+	int flush_result = newline_result == EOF ? EOF : fflush(log->file);
+	if (newline_result == EOF || flush_result != 0) {
 		perror("write to log");
 		return -1;
 	}

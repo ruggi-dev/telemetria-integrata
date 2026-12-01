@@ -411,6 +411,38 @@ static void test_advance_deadline(void)
 	CHECK(deadline.tv_sec == 106);
 }
 
+/* Riproduce i passi di main fino all'avvio SNMP, poi libera le risorse. */
+static int run_startup_for_test(daemon_log_t *log, const char *csv_path,
+				const char *mib_dir)
+{
+	daemon_resources_t resources = {.log = log};
+	program_options_t options = {
+		.host = "localhost", .community = "test", .mib_dir = mib_dir,
+	};
+	int status = open_csv_file(&resources, csv_path);
+	if (status == EXIT_SUCCESS)
+		status = write_csv_header(resources.csv);
+	if (status == EXIT_SUCCESS)
+		status = log_startup(log, options.host, csv_path);
+	if (status == EXIT_SUCCESS)
+		status = start_snmp_session(&resources, &options);
+	return release_resources(&resources, status);
+}
+
+/* Esegue preparazione, ciclo di campionamento e log di arresto. */
+static int run_monitor_for_test(FILE *csv, daemon_log_t *log,
+				unsigned int interval, unsigned int duration)
+{
+	monitor_t monitor = {
+		.csv = csv, .log = log, .interval = interval, .duration = duration,
+	};
+	int status = prepare_monitor(&monitor);
+	if (status != EXIT_SUCCESS)
+		return status;
+	status = run_sampling_loop(&monitor);
+	return log_stop_reason(log, status);
+}
+
 static void test_monitor_setup_errors(void)
 {
 	FILE *log_file = tmpfile();
@@ -429,7 +461,7 @@ static void test_monitor_setup_errors(void)
 	CHECK(stderr_fd >= 0);
 	CHECK(fflush(stderr) == 0);
 	CHECK(dup2(fileno(error_output), STDERR_FILENO) >= 0);
-	CHECK(run_monitor_with_csv(&log, path, "localhost", "test", "/dev/null/MIB", 1, 1)
+	CHECK(run_startup_for_test(&log, path, "/dev/null/MIB")
 	      == EXIT_FAILURE);
 
 	existing = fopen(path, "r");
@@ -440,7 +472,7 @@ static void test_monitor_setup_errors(void)
 	CHECK(fclose(existing) == 0);
 	CHECK(unlink(path) == 0);
 
-	CHECK(run_monitor_with_csv(&log, path, "localhost", "test", "/dev/null/MIB", 1, 1)
+	CHECK(run_startup_for_test(&log, path, "/dev/null/MIB")
 	      == EXIT_FAILURE);
 	CHECK(fflush(stderr) == 0);
 	CHECK(dup2(stderr_fd, STDERR_FILENO) >= 0);
@@ -498,11 +530,18 @@ static void test_snmp_timeout(void)
 	CHECK(alarms[0].index == 46136 && alarms[0].level == 3 &&
 	      alarms[0].position == 0 &&
 	      strcmp(alarms[0].text, "Abnormal bypass voltage(ID:0010-1)") == 0 &&
-	      strcmp(alarms[0].time, "2026-11-25 17:51:15") == 0);
+	      strcmp(alarms[0].time, "2026-11-25 10:53:15") == 0);
 	CHECK(alarms[1].index == 46160 && alarms[1].level == 2 &&
 	      alarms[1].position == 1 && strcmp(alarms[1].text, "Illegal open door") == 0);
 	CHECK(alarms[2].index == 46166 && alarms[2].level == 2 &&
-	      strcmp(alarms[2].time, "2026-11-26 15:43:14") == 0);
+	      strcmp(alarms[2].time, "2026-11-26 08:45:14") == 0);
+	mock_alarm_walk = 1;
+	mock_alarm_step = 0;
+	setenv("ECC_CLOCK_OFFSET_SECONDS", "0", 1);
+	CHECK(snmp_client_read_alarms(alarms, SNMP_MAX_ACTIVE_ALARMS, &count,
+				      alarm_error, sizeof(alarm_error)) == 0);
+	CHECK(strcmp(alarms[0].time, "2026-11-25 17:51:15") == 0);
+	unsetenv("ECC_CLOCK_OFFSET_SECONDS");
 	mock_alarm_walk = 2;
 	mock_alarm_step = 0;
 	CHECK(snmp_client_read_alarms(alarms, SNMP_MAX_ACTIVE_ALARMS, &count,
@@ -520,7 +559,7 @@ static void test_snmp_timeout(void)
 	daemon_log_t log = {.file = log_file};
 	struct timespec start, end;
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
-	CHECK(run_monitor(csv, NULL, "test.csv", &log, 1, 1) == EXIT_SUCCESS);
+	CHECK(run_monitor_for_test(csv, &log, 1, 1) == EXIT_SUCCESS);
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
 	CHECK(seconds_between(&start, &end) >= 1.0);
 	CHECK(fseek(csv, 0, SEEK_SET) == 0);
@@ -533,7 +572,7 @@ static void test_snmp_timeout(void)
 	csv = tmpfile();
 	CHECK(csv != NULL);
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
-	CHECK(run_monitor(csv, NULL, "test.csv", &log, 2, 1) == EXIT_SUCCESS);
+	CHECK(run_monitor_for_test(csv, &log, 2, 1) == EXIT_SUCCESS);
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
 	CHECK(seconds_between(&start, &end) >= 1.0);
 	CHECK(fseek(csv, 0, SEEK_END) == 0);

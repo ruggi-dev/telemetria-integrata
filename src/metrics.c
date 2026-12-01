@@ -8,27 +8,44 @@
 #include <string.h>
 #include <unistd.h>
 
+/**
+ * Controlla se un dispositivo a blocchi e costruito sopra altri dispositivi
+ * (RAID, LVM, ...): in quel caso i suoi byte sono gia contati dai dischi sotto.
+ * @return 1 se ha dispositivi sottostanti, 0 se non ne ha, -1 in caso di errore.
+ */
 static int has_slaves(unsigned int major, unsigned int minor)
 {
 	char path[256];
 	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/slaves", major, minor);
 	DIR *dir = opendir(path);
-	if (dir == NULL)
+	if (dir == NULL) {
 		return -1;
+	}
+
 	int result = 0;
-	struct dirent *entry;
 	errno = 0;
-	while ((entry = readdir(dir)) != NULL) {
-		if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+	struct dirent *entry = readdir(dir);
+
+	while (entry != NULL) {
+		int is_real_entry = strcmp(entry->d_name, ".") != 0 &&
+			strcmp(entry->d_name, "..") != 0;
+		if (is_real_entry) {
 			result = 1;
 			break;
 		}
+		entry = readdir(dir);
 	}
-	if (entry == NULL && errno != 0)
+
+	int read_failed = entry == NULL && errno != 0;
+	if (read_failed) {
 		result = -1;
+	}
+
 	int saved_errno = errno;
-	if (closedir(dir) != 0)
+	int close_status = closedir(dir);
+	if (close_status != 0) {
 		return -1;
+	}
 	errno = saved_errno;
 	return result;
 }
@@ -49,7 +66,8 @@ int metrics_read_cpu(cpu_times_t *times)
 		return -1;
 	}
 
-	if (fgets(line, sizeof(line), stat) == NULL) {
+	char *first_line = fgets(line, sizeof(line), stat);
+	if (first_line == NULL) {
 		fclose(stat);
 		fprintf(stderr, "Errore lettura /proc/stat\n");
 		return -1;
@@ -66,6 +84,45 @@ int metrics_read_cpu(cpu_times_t *times)
 	return fields >= 8 ? 0 : -1;
 }
 
+/**
+ * Decide se una riga di /proc/diskstats va contata nel throughput.
+ * Sono esclusi partizioni, loop, ram disk e dispositivi impilati, per non
+ * contare due volte gli stessi byte.
+ * @return 1 se va contata, 0 se va saltata, -1 in caso di errore.
+ */
+static int should_count_device(unsigned int major, unsigned int minor,
+			       const char *device)
+{
+	char partition_path[256];
+	snprintf(partition_path, sizeof(partition_path),
+		 "/sys/dev/block/%u:%u/partition", major, minor);
+
+	errno = 0;
+	int partition_access = access(partition_path, F_OK);
+	if (partition_access == 0) {
+		return 0;
+	}
+	if (errno != ENOENT) {
+		perror("Errore verifica partizione in sysfs");
+		return -1;
+	}
+
+	if (major == 7) {
+		return 0;
+	}
+	int ram_difference = strncmp(device, "ram", 3);
+	if (ram_difference == 0) {
+		return 0;
+	}
+
+	int stacked = has_slaves(major, minor);
+	if (stacked < 0) {
+		perror("Errore verifica dispositivi sottostanti");
+		return -1;
+	}
+	return stacked ? 0 : 1;
+}
+
 int metrics_read_io(io_stats_t *stats)
 {
 	FILE *diskstats = fopen("/proc/diskstats", "r");
@@ -76,7 +133,8 @@ int metrics_read_io(io_stats_t *stats)
 		return -1;
 	}
 
-	if (access("/sys/dev/block", F_OK) != 0) {
+	int block_access = access("/sys/dev/block", F_OK);
+	if (block_access != 0) {
 		perror("Errore accesso a /sys/dev/block");
 		fclose(diskstats);
 		return -1;
@@ -86,9 +144,12 @@ int metrics_read_io(io_stats_t *stats)
 	stats->written_sectors = 0;
 	stats->devices = 0;
 
-	while (fgets(line, sizeof(line), diskstats) != NULL) {
+	char *read_line = fgets(line, sizeof(line), diskstats);
+
+	while (read_line != NULL) {
 		unsigned int major;
 		unsigned int minor;
+		char device[128];
 		unsigned long long reads_completed;
 		unsigned long long reads_merged;
 		unsigned long long sectors_read;
@@ -96,7 +157,6 @@ int metrics_read_io(io_stats_t *stats)
 		unsigned long long writes_completed;
 		unsigned long long writes_merged;
 		unsigned long long sectors_written;
-		char device[128];
 
 		int fields = sscanf(line,
 				    "%u %u %127s %llu %llu %llu %llu %llu %llu %llu",
@@ -105,50 +165,27 @@ int metrics_read_io(io_stats_t *stats)
 				    &writes_completed, &writes_merged,
 				    &sectors_written);
 		if (fields != 10) {
-			fprintf(stderr,
-				"Formato non valido in /proc/diskstats\n");
+			fprintf(stderr, "Formato non valido in /proc/diskstats\n");
 			fclose(diskstats);
 			return -1;
 		}
 
-		(void)reads_completed;
-		(void)reads_merged;
-		(void)read_time_ms;
-		(void)writes_completed;
-		(void)writes_merged;
-
-		char partition_path[256];
-		snprintf(partition_path, sizeof(partition_path),
-			 "/sys/dev/block/%u:%u/partition", major, minor);
-
-		errno = 0;
-		if (access(partition_path, F_OK) == 0) {
-			continue;
-		}
-		if (errno != ENOENT) {
-			perror("Errore verifica partizione in sysfs");
+		int count_device = should_count_device(major, minor, device);
+		if (count_device < 0) {
 			fclose(diskstats);
 			return -1;
 		}
-
-		/* Avoid counting both stacked devices and their underlying disks. */
-		if (major == 7 || strncmp(device, "ram", 3) == 0)
-			continue;
-		int stacked = has_slaves(major, minor);
-		if (stacked < 0) {
-			perror("Errore verifica dispositivi sottostanti");
-			fclose(diskstats);
-			return -1;
+		if (count_device) {
+			stats->read_sectors += sectors_read;
+			stats->written_sectors += sectors_written;
+			stats->devices++;
 		}
-		if (stacked)
-			continue;
 
-		stats->read_sectors += sectors_read;
-		stats->written_sectors += sectors_written;
-		stats->devices++;
+		read_line = fgets(line, sizeof(line), diskstats);
 	}
 
-	if (ferror(diskstats)) {
+	int read_error = ferror(diskstats);
+	if (read_error) {
 		perror("Errore lettura /proc/diskstats");
 		fclose(diskstats);
 		return -1;
@@ -187,7 +224,8 @@ double metrics_io_throughput_mbps(const io_stats_t *previous,
 				  const io_stats_t *current,
 				  double elapsed_seconds)
 {
-	if (!isfinite(elapsed_seconds) || elapsed_seconds <= 0) {
+	int elapsed_is_finite = isfinite(elapsed_seconds);
+	if (!elapsed_is_finite || elapsed_seconds <= 0) {
 		errno = EINVAL;
 		return NAN;
 	}

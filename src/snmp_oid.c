@@ -28,25 +28,29 @@ int snmp_oid_init(const char *mib_dir)
         return -1;
     }
 
-    if (setenv("MIBS", "ALL", 1) != 0) {
+    int env_status = setenv("MIBS", "ALL", 1);
+    if (env_status != 0) {
         return -1;
     }
 
     netsnmp_init_mib();
-    if (add_mibdir(mib_dir) < 0) {
+    int mibdir_count = add_mibdir(mib_dir);
+    if (mibdir_count < 0) {
         errno = EIO;
         return -1;
     }
-    if (read_all_mibs() == NULL) {
+    struct tree *mib_tree = read_all_mibs();
+    if (mib_tree == NULL) {
         errno = ENOENT;
         return -1;
     }
 
-    if (netsnmp_ds_set_int(
-            NETSNMP_DS_LIBRARY_ID,
-            NETSNMP_DS_LIB_OID_OUTPUT_FORMAT,
-            NETSNMP_OID_OUTPUT_MODULE
-        ) != SNMPERR_SUCCESS) {
+    int format_status = netsnmp_ds_set_int(
+        NETSNMP_DS_LIBRARY_ID,
+        NETSNMP_DS_LIB_OID_OUTPUT_FORMAT,
+        NETSNMP_OID_OUTPUT_MODULE
+    );
+    if (format_status != SNMPERR_SUCCESS) {
         errno = EIO;
         return -1;
     }
@@ -75,7 +79,8 @@ int snmp_oid_translate(
 
     oid parsed_oid[MAX_OID_LEN];
     size_t parsed_oid_len = MAX_OID_LEN;
-    if (snmp_parse_oid(input, parsed_oid, &parsed_oid_len) == NULL) {
+    oid *parse_result = snmp_parse_oid(input, parsed_oid, &parsed_oid_len);
+    if (parse_result == NULL) {
         errno = ENOENT;
         return -1;
     }

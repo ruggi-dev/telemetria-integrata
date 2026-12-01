@@ -6,16 +6,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "cli.h"
 #include "daemon_log.h"
 #include "metrics.h"
 #include "snmp_metrics.h"
 
-#define DEFAULT_HOST "172.29.2.30"
 #define PATH_SIZE 4096
 #define ALARM_POLL_SECONDS 3
+#define CSV_HEADER "\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n"
 
 typedef struct {
 	size_t critical;
@@ -23,7 +26,70 @@ typedef struct {
 	size_t minor;
 } alarm_counts_t;
 
+/* Allarmi attivi all'ultima lettura e istante in cui sono stati letti. */
+typedef struct {
+	active_alarm_t alarms[SNMP_MAX_ACTIVE_ALARMS];
+	size_t count;
+	struct timespec last_poll;
+	int polled_once;
+} alarm_tracker_t;
+
+/* Tutto lo stato necessario al ciclo di campionamento. */
+typedef struct {
+	FILE *csv;
+	FILE *events;
+	daemon_log_t *log;
+	unsigned int interval;
+	unsigned int duration;
+
+	cpu_times_t previous_cpu;
+	io_stats_t previous_io;
+	struct timespec previous_time;
+
+	struct timespec deadline;
+	struct timespec finish;
+
+	alarm_tracker_t alarm_tracker;
+} monitor_t;
+
+/* Risorse aperte durante l'avvio, da chiudere in ordine inverso. */
+typedef struct {
+	daemon_log_t *log;
+	FILE *csv;
+	FILE *events;
+	int snmp_started;
+	pid_t telegram_monitor_pid;
+} daemon_resources_t;
+
+typedef struct {
+	const char *host;
+	const char *snmp_user;
+	const char *snmp_sec_level;
+	const char *snmp_auth_proto;
+	const char *snmp_auth_pass;
+	const char *snmp_priv_proto;
+	const char *snmp_priv_pass;
+	const char *mib_dir;
+	const char *csv_path;
+	unsigned int interval;
+	unsigned int duration;
+	int enable_telegram_monitor;
+} program_options_t;
+
+typedef enum {
+	OPTIONS_OK,
+	OPTIONS_HELP_SHOWN,
+	OPTIONS_INVALID
+} options_result_t;
+
 static volatile sig_atomic_t stopping;
+
+static double seconds_between(const struct timespec *start,
+			      const struct timespec *end);
+
+/* ------------------------------------------------------------------ */
+/* Errori e segnali                                                    */
+/* ------------------------------------------------------------------ */
 
 /**
  * Segnala un errore su stderr e nel log, riportando anche un errore del log.
@@ -35,10 +101,13 @@ static volatile sig_atomic_t stopping;
 static int report_error(daemon_log_t *log, const char *stderr_message,
 			const char *log_message)
 {
-	if (stderr_message != NULL)
+	if (stderr_message != NULL) {
 		fprintf(stderr, "%s\n", stderr_message);
-	if (daemon_log_write(log, "%s", log_message) != 0)
+	}
+	int log_status = daemon_log_write(log, "%s", log_message);
+	if (log_status != 0) {
 		fprintf(stderr, "Errore scrittura log\n");
+	}
 	return EXIT_FAILURE;
 }
 
@@ -53,6 +122,31 @@ static void handle_stop_signal(int signal_number)
 }
 
 /**
+ * Installa il gestore che richiede l'arresto su SIGINT e SIGTERM.
+ * @return 0 se l'installazione riesce, -1 in caso di errore.
+ */
+static int install_stop_handlers(void)
+{
+	struct sigaction action = {0};
+	action.sa_handler = handle_stop_signal;
+	sigemptyset(&action.sa_mask);
+
+	int int_status = sigaction(SIGINT, &action, NULL);
+	if (int_status != 0) {
+		return -1;
+	}
+	int term_status = sigaction(SIGTERM, &action, NULL);
+	if (term_status != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Scrittura del CSV                                                   */
+/* ------------------------------------------------------------------ */
+
+/**
  * Scrive un campo CSV tra virgolette, raddoppiando quelle presenti nel testo.
  * @param file File CSV aperto in scrittura.
  * @param text Testo del campo.
@@ -60,17 +154,26 @@ static void handle_stop_signal(int signal_number)
  */
 static int write_csv_field(FILE *file, const char *text)
 {
-	if (fputc('"', file) == EOF)
+	int put_result = fputc('"', file);
+	if (put_result == EOF) {
 		return -1;
-
-	for (const char *p = text; *p != '\0'; p++) {
-		if (*p == '"' && fputc('"', file) == EOF)
-			return -1;
-		if (fputc(*p, file) == EOF)
-			return -1;
 	}
 
-	return fputc('"', file) == EOF ? -1 : 0;
+	for (const char *p = text; *p != '\0'; p++) {
+		if (*p == '"') {
+			put_result = fputc('"', file);
+			if (put_result == EOF) {
+				return -1;
+			}
+		}
+		put_result = fputc(*p, file);
+		if (put_result == EOF) {
+			return -1;
+		}
+	}
+
+	put_result = fputc('"', file);
+	return put_result == EOF ? -1 : 0;
 }
 
 /**
@@ -89,110 +192,393 @@ static int write_csv_row(FILE *file, const char *timestamp, const char *source,
 			 const char *error)
 {
 	const char *fields[] = {timestamp, source, metric, value, unit, error};
+	size_t field_count = sizeof(fields) / sizeof(fields[0]);
 
-	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-		if (i != 0 && fputc(',', file) == EOF)
+	for (size_t i = 0; i < field_count; i++) {
+		if (i != 0) {
+			int comma_result = fputc(',', file);
+			if (comma_result == EOF) {
+				return -1;
+			}
+		}
+		int field_status = write_csv_field(file, fields[i]);
+		if (field_status != 0) {
 			return -1;
-		if (write_csv_field(file, fields[i]) != 0)
-			return -1;
+		}
 	}
 
-	return fputc('\n', file) == EOF ? -1 : 0;
+	int newline_result = fputc('\n', file);
+	return newline_result == EOF ? -1 : 0;
 }
 
-static const char *alarm_level_name(int level)
+/** Scrive una riga CSV il cui valore e un numero decimale. */
+static int write_decimal_row(FILE *csv, const char *timestamp, const char *source,
+			     const char *metric, double value, const char *unit)
 {
-	return level == 1 ? "Critical" : level == 2 ? "Major" :
-		level == 3 ? "Minor" : "Warning";
+	char text[64];
+	snprintf(text, sizeof(text), "%.6f", value);
+	return write_csv_row(csv, timestamp, source, metric, text, unit, "");
 }
 
-static int write_alarm_event(FILE *file, const char *timestamp, const char *event,
-			     const active_alarm_t *alarm)
+/** Scrive una riga CSV il cui valore e un contatore intero. */
+static int write_count_row(FILE *csv, const char *timestamp, const char *metric,
+			   size_t value)
 {
-	const char *start = alarm->time[0] != '\0' ? alarm->time : "non disponibile";
-	int written;
-	if (strcmp(event, "RIENTRATO") == 0)
-		written = fprintf(file, "Inizio ECC800: %s | %s | %s | #%lu | %s | posizione %lu | Rientro rilevato: %s\n",
-				  start, event, alarm_level_name(alarm->level), alarm->index,
-				  alarm->text, alarm->position, timestamp);
-	else
-		written = fprintf(file, "Inizio ECC800: %s | %s | %s | #%lu | %s | posizione %lu\n",
-				  start, event, alarm_level_name(alarm->level), alarm->index,
-				  alarm->text, alarm->position);
-	if (written < 0 || fflush(file) != 0)
+	char text[64];
+	snprintf(text, sizeof(text), "%zu", value);
+	return write_csv_row(csv, timestamp, "system", metric, text, "count", "");
+}
+
+/**
+ * Scrive nel CSV le due metriche locali: CPU e throughput I/O.
+ * @return 0 se la scrittura riesce, -1 in caso di errore.
+ */
+static int write_system_rows(FILE *csv, const char *timestamp,
+			     double cpu_percent, double io_mbps)
+{
+	int cpu_status = write_decimal_row(csv, timestamp, "system", "cpu_usage",
+					   cpu_percent, "%");
+	if (cpu_status != 0) {
 		return -1;
+	}
+	return write_decimal_row(csv, timestamp, "system", "io_throughput", io_mbps, "MB/s");
+}
+
+/**
+ * Scrive nel CSV una riga per ogni sensore SNMP e registra gli errori nel log.
+ * Se l'intera richiesta SNMP e fallita, l'errore comune viene registrato una
+ * sola volta invece che una volta per sensore.
+ * @return 0 se la scrittura riesce, -1 in caso di errore.
+ */
+static int write_snmp_rows(FILE *csv, daemon_log_t *log, const char *timestamp,
+			   const fusion_module_metrics_t *metrics, int snmp_status)
+{
+	if (snmp_status != 0) {
+		int log_status = daemon_log_write(log, "ERRORE SNMP: %s",
+						  metrics->sensors[0].error);
+		if (log_status != 0) {
+			return -1;
+		}
+	}
+
+	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
+		const snmp_metric_t *metric = &metrics->sensors[i];
+		int sensor_failed = metric->error[0] != '\0';
+
+		if (sensor_failed && snmp_status == 0) {
+			int log_status = daemon_log_write(log, "ERRORE SNMP %s: %s",
+							  metric->oid, metric->error);
+			if (log_status != 0) {
+				return -1;
+			}
+		}
+
+		char value_text[64] = "";
+		if (!sensor_failed) {
+			snprintf(value_text, sizeof(value_text), "%.6f", metric->value);
+		}
+
+		int row_status = write_csv_row(csv, timestamp, "snmp", metric->oid,
+					       value_text, metric->unit, metric->error);
+		if (row_status != 0) {
+			return -1;
+		}
+	}
 	return 0;
 }
 
+/**
+ * Scrive nel CSV il numero di allarmi attivi per ogni gravita.
+ * @return 0 se la scrittura riesce, -1 in caso di errore.
+ */
+static int write_alarm_count_rows(FILE *csv, const char *timestamp,
+				  const alarm_counts_t *alarms)
+{
+	int critical_status = write_count_row(csv, timestamp, "alarms_critical",
+					      alarms->critical);
+	if (critical_status != 0) {
+		return -1;
+	}
+	int major_status = write_count_row(csv, timestamp, "alarms_major", alarms->major);
+	if (major_status != 0) {
+		return -1;
+	}
+	return write_count_row(csv, timestamp, "alarms_minor", alarms->minor);
+}
+
+/**
+ * Salva nel CSV le metriche di un ciclo e registra gli eventuali errori SNMP.
+ * @param csv File CSV aperto in scrittura.
+ * @param log Log in cui registrare gli errori.
+ * @param timestamp Data e ora associate al ciclo.
+ * @param cpu_percent Utilizzo della CPU in percentuale.
+ * @param io_mbps Velocita di lettura e scrittura dei dischi in MB/s.
+ * @param metrics Letture ed eventuali errori dei sensori SNMP.
+ * @param alarms Numero di allarmi attivi per gravita.
+ * @param snmp_status Esito della richiesta SNMP; 0 indica successo.
+ * @return 0 se il salvataggio riesce, -1 in caso di errore di scrittura.
+ */
+static int write_cycle_results(FILE *csv, daemon_log_t *log, const char *timestamp,
+			       double cpu_percent, double io_mbps,
+			       const fusion_module_metrics_t *metrics,
+			       const alarm_counts_t *alarms,
+			       int snmp_status)
+{
+	int system_status = write_system_rows(csv, timestamp, cpu_percent, io_mbps);
+	if (system_status != 0) {
+		return -1;
+	}
+	int snmp_rows_status = write_snmp_rows(csv, log, timestamp, metrics, snmp_status);
+	if (snmp_rows_status != 0) {
+		return -1;
+	}
+	int count_status = write_alarm_count_rows(csv, timestamp, alarms);
+	if (count_status != 0) {
+		return -1;
+	}
+	int flush_status = fflush(csv);
+	return flush_status == 0 ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Eventi degli allarmi                                                */
+/* ------------------------------------------------------------------ */
+
+static const char *alarm_level_name(int level)
+{
+	switch (level) {
+	case 1:
+		return "Critical";
+	case 2:
+		return "Major";
+	case 3:
+		return "Minor";
+	default:
+		return "Warning";
+	}
+}
+
+/** Ora di inizio dell'allarme, oppure un testo se l'ECC800 non l'ha fornita. */
+static const char *alarm_start_text(const active_alarm_t *alarm)
+{
+	return alarm->time[0] != '\0' ? alarm->time : "non disponibile";
+}
+
+/**
+ * Aggiunge una riga leggibile al log eventi degli allarmi.
+ * @param event "NUOVO" oppure "RIENTRATO".
+ * @return 0 se la scrittura riesce, -1 in caso di errore.
+ */
+static int write_alarm_event(FILE *file, const char *timestamp, const char *event,
+			     const active_alarm_t *alarm)
+{
+	int written;
+	int is_return = strcmp(event, "RIENTRATO") == 0;
+
+	if (is_return) {
+		written = fprintf(file,
+				  "Inizio ECC800: %s | %s | %s | #%lu | %s | posizione %lu | Rientro rilevato: %s\n",
+				  alarm_start_text(alarm), event, alarm_level_name(alarm->level),
+				  alarm->index, alarm->text, alarm->position, timestamp);
+	} else {
+		written = fprintf(file,
+				  "Inizio ECC800: %s | %s | %s | #%lu | %s | posizione %lu\n",
+				  alarm_start_text(alarm), event, alarm_level_name(alarm->level),
+				  alarm->index, alarm->text, alarm->position);
+	}
+
+	if (written < 0) {
+		return -1;
+	}
+	int flush_status = fflush(file);
+	if (flush_status != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+/**
+ * Aggiunge al CSV la riga di un evento allarme.
+ * Per NUOVO il timestamp e l'ora di inizio dell'ECC800; per RIENTRATO e l'ora
+ * in cui il daemon ha rilevato il rientro.
+ * @return 0 se la scrittura riesce, -1 in caso di errore.
+ */
 static int write_alarm_history_row(FILE *csv, const char *timestamp,
 				   const char *event, const active_alarm_t *alarm)
 {
 	char description[SNMP_ALARM_TEXT_SIZE + SNMP_ALARM_TIME_SIZE + 128];
-	const char *start = alarm->time[0] != '\0' ? alarm->time : "non disponibile";
-	int is_new = strcmp(event, "NUOVO") == 0;
 	int length = snprintf(description, sizeof(description),
 			      "#%lu | %s | %s | posizione %lu | ora ECC800: %s",
 			      alarm->index, alarm_level_name(alarm->level), alarm->text,
-			      alarm->position, start);
-	if (length < 0 || (size_t)length >= sizeof(description))
+			      alarm->position, alarm_start_text(alarm));
+	int description_too_long = length < 0 || (size_t)length >= sizeof(description);
+	if (description_too_long) {
 		return -1;
-	const char *event_timestamp = is_new ? start : timestamp;
+	}
+
+	int is_new = strcmp(event, "NUOVO") == 0;
+	const char *event_timestamp = is_new ? alarm_start_text(alarm) : timestamp;
 	return write_csv_row(csv, event_timestamp, "alarm", event, description, "", "");
 }
 
+/**
+ * Cerca un allarme per indice.
+ * @return Posizione nell'array, oppure -1 se non presente.
+ */
 static int find_alarm_index(const active_alarm_t *alarms, size_t count,
 			    unsigned long index)
 {
 	for (size_t i = 0; i < count; i++) {
-		if (alarms[i].index == index)
+		if (alarms[i].index == index) {
 			return (int)i;
+		}
 	}
 	return -1;
 }
 
+/**
+ * Registra un singolo evento allarme nel CSV, nel log eventi (se presente) e
+ * nel log del daemon.
+ * @param event "NUOVO" oppure "RIENTRATO".
+ * @return 0 se la scrittura riesce, -1 in caso di errore.
+ */
+static int record_alarm_event(FILE *csv, FILE *events, daemon_log_t *log,
+			      const char *timestamp, const char *event,
+			      const active_alarm_t *alarm)
+{
+	int history_status = write_alarm_history_row(csv, timestamp, event, alarm);
+	if (history_status != 0) {
+		return -1;
+	}
+	if (events != NULL) {
+		int event_status = write_alarm_event(events, timestamp, event, alarm);
+		if (event_status != 0) {
+			return -1;
+		}
+	}
+
+	int is_new = strcmp(event, "NUOVO") == 0;
+	if (is_new) {
+		return daemon_log_write(log, "NUOVO ALLARME #%lu: %s (livello %d)",
+					alarm->index, alarm->text, alarm->level);
+	}
+	return daemon_log_write(log, "ALLARME RIENTRATO #%lu: %s",
+				alarm->index, alarm->text);
+}
+
+/**
+ * Confronta gli allarmi precedenti con quelli correnti e registra le differenze.
+ * Un allarme presente solo ora e NUOVO; uno presente solo prima e RIENTRATO.
+ * @return 0 se la scrittura riesce, -1 in caso di errore.
+ */
 static int record_alarm_changes(FILE *csv, FILE *events, daemon_log_t *log,
 				const char *timestamp,
 				const active_alarm_t *previous, size_t previous_count,
 				const active_alarm_t *current, size_t current_count)
 {
 	for (size_t i = 0; i < current_count; i++) {
-		if (find_alarm_index(previous, previous_count, current[i].index) >= 0)
+		int was_active = find_alarm_index(previous, previous_count,
+						  current[i].index) >= 0;
+		if (was_active) {
 			continue;
-		if (write_alarm_history_row(csv, timestamp, "NUOVO", &current[i]) != 0 ||
-		    (events != NULL &&
-		     write_alarm_event(events, timestamp, "NUOVO", &current[i]) != 0))
+		}
+		int event_status = record_alarm_event(csv, events, log, timestamp, "NUOVO",
+						      &current[i]);
+		if (event_status != 0) {
 			return -1;
-		if (daemon_log_write(log, "NUOVO ALLARME #%lu: %s (livello %d)",
-				     current[i].index, current[i].text, current[i].level) != 0)
-			return -1;
+		}
 	}
+
 	for (size_t i = 0; i < previous_count; i++) {
-		if (find_alarm_index(current, current_count, previous[i].index) >= 0)
+		int still_active = find_alarm_index(current, current_count,
+						    previous[i].index) >= 0;
+		if (still_active) {
 			continue;
-		if (write_alarm_history_row(csv, timestamp, "RIENTRATO", &previous[i]) != 0 ||
-		    (events != NULL &&
-		     write_alarm_event(events, timestamp, "RIENTRATO", &previous[i]) != 0))
+		}
+		int event_status = record_alarm_event(csv, events, log, timestamp,
+						      "RIENTRATO", &previous[i]);
+		if (event_status != 0) {
 			return -1;
-		if (daemon_log_write(log, "ALLARME RIENTRATO #%lu: %s",
-				     previous[i].index, previous[i].text) != 0)
-			return -1;
+		}
 	}
 	return 0;
 }
 
+/** Conta gli allarmi attivi per gravita; i Warning non sono conteggiati. */
 static alarm_counts_t count_alarm_levels(const active_alarm_t *alarms, size_t count)
 {
 	alarm_counts_t counts = {0};
 	for (size_t i = 0; i < count; i++) {
-		if (alarms[i].level == 1)
+		if (alarms[i].level == 1) {
 			counts.critical++;
-		else if (alarms[i].level == 2)
+		} else if (alarms[i].level == 2) {
 			counts.major++;
-		else if (alarms[i].level == 3)
+		} else if (alarms[i].level == 3) {
 			counts.minor++;
+		}
 	}
 	return counts;
 }
+
+/**
+ * Legge gli allarmi dall'ECC800 se sono trascorsi ALARM_POLL_SECONDS dall'ultima
+ * lettura (o se non sono mai stati letti) e ne registra i cambiamenti.
+ * Negli altri cicli resta valido l'elenco dell'ultima lettura.
+ * @param now Istante monotono del campione corrente.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+static int update_alarms_if_due(monitor_t *monitor, const char *timestamp,
+				const struct timespec *now)
+{
+	alarm_tracker_t *tracker = &monitor->alarm_tracker;
+	int is_due = 1;
+	if (tracker->polled_once) {
+		double seconds_since_poll = seconds_between(&tracker->last_poll, now);
+		is_due = seconds_since_poll >= ALARM_POLL_SECONDS;
+	}
+	if (!is_due) {
+		return EXIT_SUCCESS;
+	}
+
+	active_alarm_t updated[SNMP_MAX_ACTIVE_ALARMS] = {0};
+	size_t updated_count = 0;
+	char alarm_error[SNMP_METRIC_ERROR_SIZE];
+	int alarm_status = snmp_client_read_alarms(updated, SNMP_MAX_ACTIVE_ALARMS,
+						   &updated_count, alarm_error,
+						   sizeof(alarm_error));
+
+	if (alarm_status == 0) {
+		int record_status = record_alarm_changes(
+			monitor->csv, monitor->events, monitor->log, timestamp,
+			tracker->alarms, tracker->count, updated, updated_count);
+		if (record_status != 0) {
+			return report_error(monitor->log,
+					    "Errore scrittura log eventi allarme.",
+					    "ERRORE: scrittura log eventi allarme");
+		}
+		memcpy(tracker->alarms, updated, updated_count * sizeof(updated[0]));
+		tracker->count = updated_count;
+	} else {
+		int log_status = daemon_log_write(monitor->log, "ERRORE SNMP allarmi: %s",
+						  alarm_error);
+		if (log_status != 0) {
+			return report_error(monitor->log, "Errore scrittura log.",
+					    "ERRORE scrittura log lettura allarmi");
+		}
+	}
+
+	int clock_status = clock_gettime(CLOCK_MONOTONIC, &tracker->last_poll);
+	if (clock_status != 0) {
+		perror("clock_gettime");
+		return EXIT_FAILURE;
+	}
+	tracker->polled_once = 1;
+	return EXIT_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tempo                                                               */
+/* ------------------------------------------------------------------ */
 
 /**
  * Formatta la data e l'ora locali correnti con precisione al millisecondo.
@@ -206,12 +592,18 @@ static int format_current_timestamp(char *buffer, size_t size)
 	struct tm local;
 	char date[32];
 
-	if (clock_gettime(CLOCK_REALTIME, &now) != 0)
+	int clock_status = clock_gettime(CLOCK_REALTIME, &now);
+	if (clock_status != 0) {
 		return -1;
-	if (localtime_r(&now.tv_sec, &local) == NULL)
+	}
+	struct tm *local_result = localtime_r(&now.tv_sec, &local);
+	if (local_result == NULL) {
 		return -1;
-	if (strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local) == 0)
+	}
+	size_t date_length = strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local);
+	if (date_length == 0) {
 		return -1;
+	}
 
 	int written = snprintf(buffer, size, "%s.%03ld", date, now.tv_nsec / 1000000L);
 	if (written < 0 || (size_t)written >= size) {
@@ -242,11 +634,11 @@ static double seconds_between(const struct timespec *start,
  */
 static int wait_for_deadline(const struct timespec *deadline)
 {
-	int result;
+	int result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline, NULL);
 
-	do {
+	while (result == EINTR && !stopping) {
 		result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline, NULL);
-	} while (result == EINTR && !stopping);
+	}
 
 	if (result != 0 && !(result == EINTR && stopping)) {
 		errno = result;
@@ -254,23 +646,6 @@ static int wait_for_deadline(const struct timespec *deadline)
 	}
 
 	return 0;
-}
-
-/**
- * Legge i contatori CPU e I/O e l'istante monotono del campione.
- * @param cpu Destinazione dei contatori CPU.
- * @param io Destinazione dei contatori I/O.
- * @param sample_time Destinazione dell'istante di lettura.
- * @return 0 se tutte le letture riescono, -1 in caso di errore.
- */
-static int read_system_counters(cpu_times_t *cpu, io_stats_t *io,
-				struct timespec *sample_time)
-{
-	if (metrics_read_cpu(cpu) != 0)
-		return -1;
-	if (metrics_read_io(io) != 0)
-		return -1;
-	return clock_gettime(CLOCK_MONOTONIC, sample_time);
 }
 
 /**
@@ -285,242 +660,301 @@ static int advance_deadline(struct timespec *deadline, unsigned int interval,
 {
 	int overflow = __builtin_add_overflow(deadline->tv_sec, interval,
 					      &deadline->tv_sec);
-	if (overflow)
+	if (overflow) {
 		return -1;
+	}
 
 	double delay = seconds_between(deadline, now);
 	while (delay >= interval) {
 		overflow = __builtin_add_overflow(deadline->tv_sec, interval,
 						  &deadline->tv_sec);
-		if (overflow)
+		if (overflow) {
 			return -1;
+		}
 		delay = seconds_between(deadline, now);
 	}
 	return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Ciclo di campionamento                                              */
+/* ------------------------------------------------------------------ */
+
 /**
- * Salva nel CSV le metriche di un ciclo e registra gli eventuali errori SNMP.
- * @param csv File CSV aperto in scrittura.
- * @param log Log in cui registrare gli errori.
- * @param timestamp Data e ora associate al ciclo.
- * @param cpu_percent Utilizzo della CPU in percentuale.
- * @param io_mbps Velocita di lettura e scrittura dei dischi in MB/s.
- * @param metrics Letture ed eventuali errori dei sensori SNMP.
- * @param snmp_status Esito della richiesta SNMP; 0 indica successo.
- * @return 0 se il salvataggio riesce, -1 in caso di errore di scrittura.
+ * Legge i contatori CPU e I/O e l'istante monotono del campione.
+ * @param cpu Destinazione dei contatori CPU.
+ * @param io Destinazione dei contatori I/O.
+ * @param sample_time Destinazione dell'istante di lettura.
+ * @return 0 se tutte le letture riescono, -1 in caso di errore.
  */
-static int write_cycle_results(FILE *csv, daemon_log_t *log, const char *timestamp,
-			       double cpu_percent, double io_mbps,
-			       const fusion_module_metrics_t *metrics,
-			       const alarm_counts_t *alarms,
-			       int snmp_status)
+static int read_system_counters(cpu_times_t *cpu, io_stats_t *io,
+				struct timespec *sample_time)
 {
-	char number[64];
-
-	snprintf(number, sizeof(number), "%.6f", cpu_percent);
-	if (write_csv_row(csv, timestamp, "system", "cpu_usage", number, "%", "") != 0)
+	int cpu_status = metrics_read_cpu(cpu);
+	if (cpu_status != 0) {
 		return -1;
-
-	snprintf(number, sizeof(number), "%.6f", io_mbps);
-	if (write_csv_row(csv, timestamp, "system", "io_throughput", number, "MB/s", "") != 0)
-		return -1;
-
-	if (snmp_status != 0 &&
-	    daemon_log_write(log, "ERRORE SNMP: %s", metrics->sensors[0].error) != 0)
-		return -1;
-
-	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
-		const snmp_metric_t *metric = &metrics->sensors[i];
-		const char *value = "";
-
-		if (metric->error[0] == '\0') {
-			snprintf(number, sizeof(number), "%.6f", metric->value);
-			value = number;
-		} else if (snmp_status == 0 &&
-			   daemon_log_write(log, "ERRORE SNMP %s: %s",
-					    metric->oid, metric->error) != 0) {
-			return -1;
-		}
-
-		if (write_csv_row(csv, timestamp, "snmp", metric->oid, value,
-				  metric->unit, metric->error) != 0)
-			return -1;
 	}
-	snprintf(number, sizeof(number), "%zu", alarms->critical);
-	if (write_csv_row(csv, timestamp, "system", "alarms_critical",
-			  number, "count", "") != 0)
+	int io_status = metrics_read_io(io);
+	if (io_status != 0) {
 		return -1;
-	snprintf(number, sizeof(number), "%zu", alarms->major);
-	if (write_csv_row(csv, timestamp, "system", "alarms_major",
-			  number, "count", "") != 0)
-		return -1;
-	snprintf(number, sizeof(number), "%zu", alarms->minor);
-	if (write_csv_row(csv, timestamp, "system", "alarms_minor",
-			  number, "count", "") != 0)
-		return -1;
-
-	return fflush(csv) == 0 ? 0 : -1;
+	}
+	return clock_gettime(CLOCK_MONOTONIC, sample_time);
 }
 
 /**
- * Raccoglie periodicamente le metriche locali e SNMP fino all'arresto.
- * @param csv File CSV aperto in scrittura.
- * @param csv_path Percorso del CSV da mostrare all'avvio.
- * @param log Log in cui registrare eventi ed errori.
- * @param interval Intervallo nominale tra i campioni in secondi.
- * @param duration Durata in secondi, oppure 0 per una raccolta senza limite.
- * @return EXIT_SUCCESS all'arresto normale, EXIT_FAILURE in caso di errore.
+ * Imposta la prima scadenza di campionamento e, se richiesta, la fine della
+ * raccolta.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE se i tempi non sono rappresentabili.
  */
-static int run_monitor(FILE *csv, FILE *events, const char *csv_path, daemon_log_t *log,
-		       unsigned int interval, unsigned int duration)
+static int schedule_first_sample(monitor_t *monitor)
 {
-	cpu_times_t previous_cpu, current_cpu;
-	io_stats_t previous_io, current_io;
-	struct timespec previous_time, current_time, deadline, finish;
-	active_alarm_t active_alarms[SNMP_MAX_ACTIVE_ALARMS] = {0};
-	size_t active_alarm_count = 0;
-	struct timespec last_alarm_poll = {0};
-	int alarm_poll_initialized = 0;
+	monitor->deadline = monitor->previous_time;
+	monitor->finish = monitor->previous_time;
 
-	// Lettura iniziale delle metriche di sistema e del tempo corrente
-	if (read_system_counters(&previous_cpu, &previous_io, &previous_time) != 0) {
-		return report_error(log, "Impossibile leggere le metriche iniziali.",
-				    "ERRORE: lettura metriche iniziali");
-	}
-
-	printf("CSV: %s\nLog: %s\n", csv_path, log->filepath);
-	fflush(stdout);
-
-	deadline = previous_time;
-	finish = previous_time;
-
-	int deadline_overflow =
-		__builtin_add_overflow(deadline.tv_sec, interval, &deadline.tv_sec);
+	int deadline_overflow = __builtin_add_overflow(
+		monitor->deadline.tv_sec, monitor->interval, &monitor->deadline.tv_sec);
 
 	int finish_overflow = 0;
-	if (!deadline_overflow && duration != 0) {
-		finish_overflow =
-			__builtin_add_overflow(finish.tv_sec, duration, &finish.tv_sec);
+	if (!deadline_overflow && monitor->duration != 0) {
+		finish_overflow = __builtin_add_overflow(
+			monitor->finish.tv_sec, monitor->duration, &monitor->finish.tv_sec);
 	}
 
 	if (deadline_overflow || finish_overflow) {
-		return report_error(log, "Scadenza di campionamento non valida.",
+		return report_error(monitor->log, "Scadenza di campionamento non valida.",
 				    "ERRORE: scadenza di campionamento non valida");
 	}
+	return EXIT_SUCCESS;
+}
+
+/** Vero se la durata richiesta termina prima della prossima scadenza. */
+static int finish_is_before_next_sample(const monitor_t *monitor)
+{
+	if (monitor->duration == 0) {
+		return 0;
+	}
+	double seconds_after_finish = seconds_between(&monitor->finish, &monitor->deadline);
+	return seconds_after_finish > 0;
+}
+
+/**
+ * Esegue un campione completo: metriche locali, sensori SNMP, allarmi e
+ * scrittura nel CSV.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+static int take_sample(monitor_t *monitor)
+{
+	cpu_times_t current_cpu;
+	io_stats_t current_io;
+	struct timespec current_time;
+	char timestamp[64];
+
+	int counters_status = read_system_counters(&current_cpu, &current_io, &current_time);
+	int timestamp_status = -1;
+	if (counters_status == 0) {
+		timestamp_status = format_current_timestamp(timestamp, sizeof(timestamp));
+	}
+	if (counters_status != 0 || timestamp_status != 0) {
+		return report_error(monitor->log,
+				    "Errore lettura metriche di sistema o orologio.",
+				    "ERRORE: lettura metriche di sistema o orologio");
+	}
+
+	double elapsed_seconds = seconds_between(&monitor->previous_time, &current_time);
+	if (elapsed_seconds <= 0) {
+		fprintf(stderr, "Intervallo di campionamento non valido.\n");
+		return EXIT_FAILURE;
+	}
+
+	double cpu_percent = metrics_cpu_usage_percent(&monitor->previous_cpu, &current_cpu);
+	double io_mbps = metrics_io_throughput_mbps(&monitor->previous_io, &current_io,
+						    elapsed_seconds);
+	int cpu_is_valid = isfinite(cpu_percent);
+	int io_is_valid = isfinite(io_mbps);
+	if (!cpu_is_valid || !io_is_valid) {
+		return report_error(
+			monitor->log,
+			"Contatori di sistema non validi o topologia dischi cambiata.",
+			"ERRORE: contatori di sistema non validi o topologia dischi cambiata");
+	}
+
+	monitor->previous_cpu = current_cpu;
+	monitor->previous_io = current_io;
+	monitor->previous_time = current_time;
+
+	fusion_module_metrics_t metrics;
+	int snmp_status = snmp_client_read_metrics(&metrics);
+
+	int alarms_status = update_alarms_if_due(monitor, timestamp, &current_time);
+	if (alarms_status != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+
+	alarm_counts_t alarm_counts = count_alarm_levels(monitor->alarm_tracker.alarms,
+							 monitor->alarm_tracker.count);
+	int write_status = write_cycle_results(monitor->csv, monitor->log, timestamp,
+					       cpu_percent, io_mbps, &metrics,
+					       &alarm_counts, snmp_status);
+	if (write_status != 0) {
+		perror("Scrittura CSV o log");
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Prepara la scadenza del campione successivo.
+ * @param finished Impostato a 1 se la durata richiesta e stata raggiunta.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+static int schedule_next_sample(monitor_t *monitor, int *finished)
+{
+	struct timespec now;
+	*finished = 0;
+
+	int clock_status = clock_gettime(CLOCK_MONOTONIC, &now);
+	if (clock_status != 0) {
+		perror("clock_gettime");
+		return EXIT_FAILURE;
+	}
+
+	if (monitor->duration != 0) {
+		double seconds_past_finish = seconds_between(&monitor->finish, &now);
+		if (seconds_past_finish >= 0) {
+			*finished = 1;
+			return EXIT_SUCCESS;
+		}
+	}
+
+	int advance_status = advance_deadline(&monitor->deadline, monitor->interval, &now);
+	if (advance_status != 0) {
+		return report_error(monitor->log, "Scadenza di campionamento non valida.",
+				    "ERRORE: scadenza di campionamento non valida");
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Legge le metriche iniziali e calcola la prima scadenza di campionamento.
+ * @param monitor Stato da inizializzare; csv, events, log, interval e duration
+ *        devono essere gia impostati.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+static int prepare_monitor(monitor_t *monitor)
+{
+	int initial_status = read_system_counters(&monitor->previous_cpu,
+						  &monitor->previous_io,
+						  &monitor->previous_time);
+	if (initial_status != 0) {
+		return report_error(monitor->log,
+				    "Impossibile leggere le metriche iniziali.",
+				    "ERRORE: lettura metriche iniziali");
+	}
+
+	int first_sample_status = schedule_first_sample(monitor);
+	if (first_sample_status != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Ripete attesa, campionamento e calcolo della scadenza successiva finche non
+ * arriva un segnale di arresto o scade la durata richiesta.
+ * @return EXIT_SUCCESS all'arresto normale, EXIT_FAILURE in caso di errore.
+ */
+static int run_sampling_loop(monitor_t *monitor)
+{
 	int exit_status = EXIT_SUCCESS;
 
 	while (!stopping) {
-		int finish_before_sample = 0;
-		if (duration != 0) {
-			double time_after_finish = seconds_between(&finish, &deadline);
-			finish_before_sample = time_after_finish > 0;
-		}
-		const struct timespec *next_wakeup = finish_before_sample ? &finish : &deadline;
-		if (wait_for_deadline(next_wakeup) != 0) {
+		int finish_comes_first = finish_is_before_next_sample(monitor);
+		const struct timespec *wakeup = finish_comes_first ? &monitor->finish
+								     : &monitor->deadline;
+
+		int wait_status = wait_for_deadline(wakeup);
+		if (wait_status != 0) {
 			perror("Attesa campione");
 			exit_status = EXIT_FAILURE;
 			break;
 		}
-		if (stopping || finish_before_sample)
-			break;
-
-		char timestamp[64];
-		if (read_system_counters(&current_cpu, &current_io, &current_time) != 0 ||
-		    format_current_timestamp(timestamp, sizeof(timestamp)) != 0) {
-			exit_status = report_error(
-				log, "Errore lettura metriche di sistema o orologio.",
-				"ERRORE: lettura metriche di sistema o orologio");
+		if (stopping || finish_comes_first) {
 			break;
 		}
 
-		double elapsed_seconds = seconds_between(&previous_time, &current_time);
-		if (elapsed_seconds <= 0) {
-			fprintf(stderr, "Intervallo di campionamento non valido.\n");
-			exit_status = EXIT_FAILURE;
+		exit_status = take_sample(monitor);
+		if (exit_status != EXIT_SUCCESS) {
 			break;
 		}
 
-		double cpu_percent = metrics_cpu_usage_percent(&previous_cpu, &current_cpu);
-		double io_mbps = metrics_io_throughput_mbps(&previous_io, &current_io,
-							     elapsed_seconds);
-		if (!isfinite(cpu_percent) || !isfinite(io_mbps)) {
-			exit_status = report_error(
-				log, "Contatori di sistema non validi o topologia dischi cambiata.",
-				"ERRORE: contatori di sistema non validi o topologia dischi cambiata");
+		int finished = 0;
+		exit_status = schedule_next_sample(monitor, &finished);
+		if (exit_status != EXIT_SUCCESS || finished) {
 			break;
 		}
-
-		previous_cpu = current_cpu;
-		previous_io = current_io;
-		previous_time = current_time;
-
-		fusion_module_metrics_t metrics;
-		int snmp_status = snmp_client_read_metrics(&metrics);
-		int poll_alarms = !alarm_poll_initialized ||
-			seconds_between(&last_alarm_poll, &current_time) >= ALARM_POLL_SECONDS;
-		if (poll_alarms) {
-			active_alarm_t updated_alarms[SNMP_MAX_ACTIVE_ALARMS] = {0};
-			size_t updated_count = 0;
-			char alarm_error[SNMP_METRIC_ERROR_SIZE];
-			int alarm_status = snmp_client_read_alarms(
-				updated_alarms, SNMP_MAX_ACTIVE_ALARMS, &updated_count,
-				alarm_error, sizeof(alarm_error));
-			if (alarm_status == 0) {
-				if (record_alarm_changes(csv, events, log, timestamp, active_alarms,
-							 active_alarm_count, updated_alarms,
-							 updated_count) != 0) {
-					exit_status = report_error(
-						log, "Errore scrittura log eventi allarme.",
-						"ERRORE: scrittura log eventi allarme");
-					break;
-				}
-				memcpy(active_alarms, updated_alarms,
-				       updated_count * sizeof(active_alarms[0]));
-				active_alarm_count = updated_count;
-			} else if (daemon_log_write(log, "ERRORE SNMP allarmi: %s",
-						    alarm_error) != 0) {
-				exit_status = report_error(log, "Errore scrittura log.",
-							   "ERRORE scrittura log lettura allarmi");
-				break;
-			}
-			if (clock_gettime(CLOCK_MONOTONIC, &last_alarm_poll) != 0) {
-				perror("clock_gettime");
-				exit_status = EXIT_FAILURE;
-				break;
-			}
-			alarm_poll_initialized = 1;
-		}
-		alarm_counts_t alarm_counts = count_alarm_levels(active_alarms,
-								 active_alarm_count);
-		if (write_cycle_results(csv, log, timestamp, cpu_percent, io_mbps,
-					&metrics, &alarm_counts, snmp_status) != 0) {
-			perror("Scrittura CSV o log");
-			exit_status = EXIT_FAILURE;
-			break;
-		}
-
-		struct timespec now;
-		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-			perror("clock_gettime");
-			exit_status = EXIT_FAILURE;
-			break;
-		}
-		if (duration != 0 && seconds_between(&finish, &now) >= 0)
-			break;
-		if (advance_deadline(&deadline, interval, &now) != 0) {
-			exit_status = report_error(log, "Scadenza di campionamento non valida.",
-						   "ERRORE: scadenza di campionamento non valida");
-			break;
-		}
-	}
-
-	if (daemon_log_write(log, "Arresto: %s",
-			     exit_status == EXIT_SUCCESS ? "completato" : "errore") != 0) {
-		fprintf(stderr, "Errore scrittura log\n");
-		exit_status = EXIT_FAILURE;
 	}
 	return exit_status;
+}
+
+/**
+ * Registra nel log il motivo dell'arresto.
+ * @param exit_status Esito della raccolta.
+ * @return exit_status, oppure EXIT_FAILURE se la scrittura nel log fallisce.
+ */
+static int log_stop_reason(daemon_log_t *log, int exit_status)
+{
+	const char *stop_reason = exit_status == EXIT_SUCCESS ? "completato" : "errore";
+	int log_status = daemon_log_write(log, "Arresto: %s", stop_reason);
+	if (log_status != 0) {
+		fprintf(stderr, "Errore scrittura log\n");
+		return EXIT_FAILURE;
+	}
+	return exit_status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Apertura dei file e avvio                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Ricava il percorso del log eventi allarmi dal percorso del CSV:
+ * "x.csv" diventa "x.alarms.log", altrimenti si aggiunge ".alarms.log".
+ * @return 0 se il percorso entra nel buffer, -1 se e troppo lungo.
+ */
+static int build_events_path(const char *csv_path, char *events_path, size_t size)
+{
+	size_t csv_length = strlen(csv_path);
+	int has_csv_extension = 0;
+	if (csv_length >= 4) {
+		int extension_difference = strcmp(csv_path + csv_length - 4, ".csv");
+		has_csv_extension = extension_difference == 0;
+	}
+
+	int written;
+	if (has_csv_extension) {
+		written = snprintf(events_path, size, "%.*s.alarms.log",
+				   (int)(csv_length - 4), csv_path);
+	} else {
+		written = snprintf(events_path, size, "%s.alarms.log", csv_path);
+	}
+
+	return written < 0 || (size_t)written >= size ? -1 : 0;
+}
+
+/**
+ * Ricava il percorso CSV predefinito sostituendo l'estensione del file di log.
+ * @return 0 se riesce, -1 se il nome del log non ha estensione.
+ */
+static int build_default_csv_path(const daemon_log_t *log, char *csv_path, size_t size)
+{
+	snprintf(csv_path, size, "%s", log->filepath);
+	char *extension = strrchr(csv_path, '.');
+	if (extension == NULL) {
+		return -1;
+	}
+
+	memcpy(extension, ".csv", 5);
+	return 0;
 }
 
 /**
@@ -530,114 +964,396 @@ static int run_monitor(FILE *csv, FILE *events, const char *csv_path, daemon_log
 static void print_usage(const char *program)
 {
 	printf("Uso: %s [-H host] [-M directory_mib] [-o nuovo_file_csv]\n"
-	       "       [-c community] [-i intervallo_secondi] [-d durata_secondi] [-h]\n"
-	       "Community: -c oppure ECC_COMMUNITY; -c ha la precedenza.\n"
+	       "       [-i intervallo_secondi] [-d durata_secondi] [-t] [-h]\n"
+	       "\n"
+	       "Host: -H oppure ECC_HOST;\n"
+	       "SNMP v3 (variabili d'ambiente obbligatorie):\n"
+	       "  ECC800_SNMP_USER         Username per autenticazione SNMP v3\n"
+	       "  ECC800_SNMP_SEC_LEVEL    Livello di sicurezza (noAuthNoPriv, authNoPriv, authPriv)\n"
+	       "  ECC800_SNMP_AUTH_PROTO   Protocollo autenticazione (MD5, SHA, SHA-1)\n"
+	       "  ECC800_SNMP_AUTH_PASS    Password di autenticazione\n"
+	       "  ECC800_SNMP_PRIV_PROTO   Protocollo encryption (DES, AES, AES-128, AES-192, AES-256)\n"
+	       "  ECC800_SNMP_PRIV_PASS    Password di encryption\n"
+	       "\n"
 	       "Intervallo predefinito: 1 secondo; durata predefinita: illimitata.\n"
+	       "Flag -t: abilita il monitor Telegram (esegue in parallelo).\n"
 	       "Terminare con Ctrl+C o SIGTERM.\n", program);
 }
 
 /**
- * Scrive l'intestazione, apre la sessione SNMP e avvia il monitor.
- * @param csv File CSV aperto in scrittura.
- * @param csv_path Percorso del file CSV.
- * @param log Log aperto.
- * @param host Indirizzo della centralina.
- * @param community Community SNMPv2c.
- * @param mib_dir Directory dei MIB.
- * @param interval Intervallo nominale tra i campioni in secondi.
- * @param duration Durata in secondi, oppure 0 per una raccolta senza limite.
- * @return EXIT_SUCCESS all'arresto normale, EXIT_FAILURE in caso di errore.
+ * Sceglie il percorso del CSV: quello indicato con -o, oppure quello ricavato
+ * dal nome del log.
+ * @param default_csv Buffer che ospita il percorso ricavato dal log.
+ * @return Il percorso scelto, oppure NULL dopo aver stampato l'errore.
  */
-static int run_monitor_with_snmp(FILE *csv, const char *csv_path, daemon_log_t *log,
-				 const char *host, const char *community, const char *mib_dir,
-				 unsigned int interval, unsigned int duration)
+static const char *select_csv_path(const program_options_t *options,
+				   const daemon_log_t *log,
+				   char *default_csv, size_t size)
 {
-	if (fputs("\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n", csv) == EOF ||
-	    fflush(csv) != 0) {
+	if (options->csv_path != NULL) {
+		return options->csv_path;
+	}
+
+	int default_path_status = build_default_csv_path(log, default_csv, size);
+	if (default_path_status != 0) {
+		fprintf(stderr, "Nome log non valido.\n");
+		return NULL;
+	}
+	return default_csv;
+}
+
+/**
+ * Crea il file CSV; fallisce se esiste gia.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver stampato l'errore.
+ */
+static int open_csv_file(daemon_resources_t *resources, const char *csv_path)
+{
+	resources->csv = fopen(csv_path, "wx");
+	if (resources->csv == NULL) {
+		perror(csv_path);
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Scrive l'intestazione del CSV e la rende subito visibile su disco.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver stampato l'errore.
+ */
+static int write_csv_header(FILE *csv)
+{
+	int header_result = fputs(CSV_HEADER, csv);
+	int header_flush = header_result == EOF ? EOF : fflush(csv);
+	if (header_result == EOF || header_flush != 0) {
 		perror("Scrittura intestazione CSV");
 		return EXIT_FAILURE;
 	}
+	return EXIT_SUCCESS;
+}
 
-	if (daemon_log_write(log, "Avvio; host SNMP: %s; CSV: %s", host, csv_path) != 0)
+/**
+ * Registra nel log l'avvio del demone con host SNMP e percorso del CSV.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE se la scrittura nel log fallisce.
+ */
+static int log_startup(daemon_log_t *log, const char *host, const char *csv_path)
+{
+	int log_status = daemon_log_write(log, "Avvio; host SNMP: %s; CSV: %s",
+					  host, csv_path);
+	if (log_status != 0) {
 		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
 
-	if (snmp_client_init(host, community, mib_dir) != 0) {
-		return report_error(log, NULL,
+/**
+ * Carica i MIB e apre la sessione SNMP verso la centralina.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+static int start_snmp_session(daemon_resources_t *resources,
+			      const program_options_t *options)
+{
+	int snmp_status = snmp_client_init(options->host,
+					   options->snmp_user,
+					   options->snmp_sec_level,
+					   options->snmp_auth_proto,
+					   options->snmp_auth_pass,
+					   options->snmp_priv_proto,
+					   options->snmp_priv_pass,
+					   options->mib_dir);
+	if (snmp_status != 0) {
+		return report_error(resources->log, NULL,
 				    "ERRORE: inizializzazione SNMP fallita (vedi stderr)");
 	}
+	resources->snmp_started = 1;
+	return EXIT_SUCCESS;
+}
 
-	char events_path[PATH_SIZE];
-	size_t csv_length = strlen(csv_path);
-	int event_path_length;
-	if (csv_length >= 4 && strcmp(csv_path + csv_length - 4, ".csv") == 0) {
-		event_path_length = snprintf(events_path, sizeof(events_path), "%.*s.alarms.log",
-					     (int)(csv_length - 4), csv_path);
-	} else {
-		event_path_length = snprintf(events_path, sizeof(events_path),
-					     "%s.alarms.log", csv_path);
-	}
-	if (event_path_length < 0 || (size_t)event_path_length >= sizeof(events_path)) {
-		snmp_client_close();
+/**
+ * Ricava il percorso del log eventi dal percorso del CSV.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+static int select_events_path(daemon_log_t *log, const char *csv_path,
+			      char *events_path, size_t size)
+{
+	int path_status = build_events_path(csv_path, events_path, size);
+	if (path_status != 0) {
 		return report_error(log, "Percorso log allarmi troppo lungo.",
 				    "ERRORE: percorso log allarmi troppo lungo");
 	}
-	FILE *events = fopen(events_path, "wx");
-	if (events == NULL) {
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Crea il log eventi allarmi; fallisce se esiste gia.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+static int open_events_file(daemon_resources_t *resources, const char *events_path)
+{
+	resources->events = fopen(events_path, "wx");
+	if (resources->events == NULL) {
 		perror(events_path);
-		snmp_client_close();
-		return report_error(log, NULL, "ERRORE: apertura log eventi allarmi");
+		return report_error(resources->log, NULL,
+				    "ERRORE: apertura log eventi allarmi");
 	}
+	return EXIT_SUCCESS;
+}
+
+/** Mostra all'utente dove vengono scritti CSV, log ed eventi allarmi. */
+static void print_output_paths(const char *csv_path, const daemon_log_t *log,
+			       const char *events_path)
+{
 	printf("Eventi allarmi: %s\n", events_path);
+	printf("CSV: %s\nLog: %s\n", csv_path, log->filepath);
 	fflush(stdout);
-	int exit_status = run_monitor(csv, events, csv_path, log, interval, duration);
-	if (fclose(events) != 0) {
-		perror("Chiusura log eventi allarmi");
-		exit_status = EXIT_FAILURE;
+}
+
+/**
+ * Chiude, nell'ordine inverso all'apertura, log eventi, sessione SNMP e CSV.
+ * Le risorse non ancora aperte vengono ignorate.
+ * @param exit_status Esito della raccolta.
+ * @return exit_status, oppure EXIT_FAILURE se una chiusura fallisce.
+ */
+static int release_resources(daemon_resources_t *resources, int exit_status)
+{
+	/* Termina il processo monitor Telegram, se avviato */
+	if (resources->telegram_monitor_pid > 0) {
+		int kill_status = kill(resources->telegram_monitor_pid, SIGTERM);
+		if (kill_status == 0) {
+			/* Aspetta che il processo termini, con timeout di 2 secondi */
+			struct timespec start, now;
+			clock_gettime(CLOCK_MONOTONIC, &start);
+
+			int wait_result = 0;
+			while (wait_result == 0) {
+				pid_t waited = waitpid(resources->telegram_monitor_pid, NULL,
+						       WNOHANG);
+				if (waited == resources->telegram_monitor_pid) {
+					break;
+				}
+				if (waited == -1) {
+					break;
+				}
+
+				/* Controlla timeout */
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				if (now.tv_sec - start.tv_sec >= 2) {
+					/* Timeout: invia SIGKILL */
+					kill(resources->telegram_monitor_pid, SIGKILL);
+					waitpid(resources->telegram_monitor_pid, NULL, 0);
+					break;
+				}
+
+				/* Dormi un po' e riprova */
+				usleep(50000);
+			}
+		}
+		else {
+			perror("Terminazione monitor Telegram");
+		}
+		resources->telegram_monitor_pid = -1;
 	}
-	snmp_client_close();
+
+	if (resources->events != NULL) {
+		int events_close_status = fclose(resources->events);
+		resources->events = NULL;
+		if (events_close_status != 0) {
+			perror("Chiusura log eventi allarmi");
+			exit_status = EXIT_FAILURE;
+		}
+	}
+
+	if (resources->snmp_started) {
+		snmp_client_close();
+		resources->snmp_started = 0;
+	}
+
+	if (resources->csv != NULL) {
+		int csv_close_status = fclose(resources->csv);
+		resources->csv = NULL;
+		if (csv_close_status != 0) {
+			perror("Chiusura CSV");
+			exit_status = EXIT_FAILURE;
+		}
+	}
 	return exit_status;
 }
 
 /**
- * Apre il CSV, avvia il monitor e chiude il file al termine.
- * @param log Log aperto.
- * @param csv_path Percorso del CSV, oppure NULL per usare quello predefinito.
- * @param host Indirizzo della centralina.
- * @param community Community SNMPv2c.
- * @param mib_dir Directory dei MIB.
- * @param interval Intervallo nominale tra i campioni in secondi.
- * @param duration Durata in secondi, oppure 0 per una raccolta senza limite.
- * @return EXIT_SUCCESS all'arresto normale, EXIT_FAILURE in caso di errore.
+ * Chiude il file di log del demone.
+ * @return exit_status, oppure EXIT_FAILURE se la chiusura fallisce.
  */
-static int run_monitor_with_csv(daemon_log_t *log, const char *csv_path,
-				const char *host, const char *community, const char *mib_dir,
-				unsigned int interval, unsigned int duration)
+static int close_log_file(daemon_log_t *log, int exit_status)
 {
-	char default_csv[sizeof(log->filepath)];
-	if (csv_path == NULL) {
-		snprintf(default_csv, sizeof(default_csv), "%s", log->filepath);
-		char *extension = strrchr(default_csv, '.');
-		if (extension == NULL) {
-			fprintf(stderr, "Nome log non valido.\n");
-			return EXIT_FAILURE;
-		}
-		memcpy(extension, ".csv", 5);
-		csv_path = default_csv;
+	int log_close_status = daemon_log_close(log);
+	if (log_close_status != 0) {
+		perror("Chiusura log");
+		return EXIT_FAILURE;
 	}
+	return exit_status;
+}
 
-	FILE *csv = fopen(csv_path, "wx");
-	if (csv == NULL) {
-		perror(csv_path);
+/**
+ * Lancia il monitor Telegram come processo figlio (non-bloccante).
+ * Se il lancio fallisce, il daemon continua normalmente.
+ * Cercherà telegram-dashboard in ./build/, poi nel PATH.
+ * @param resources Struttura per tracciare il PID del processo figlio.
+ * @param csv_path Percorso del file CSV da passare al monitor.
+ * @param log Log daemon per registrare l'avvio.
+ * @return EXIT_SUCCESS se il fork è riuscito (anche se exec fallisce nel figlio),
+ *         EXIT_FAILURE se il fork stesso fallisce.
+ */
+static int launch_telegram_monitor(daemon_resources_t *resources,
+				   const char *csv_path, daemon_log_t *log)
+{
+	pid_t pid = fork();
+	if (pid == -1) {
+		perror("fork() per telegram monitor");
+		daemon_log_write(log, "Errore avvio monitor Telegram: fork fallito");
 		return EXIT_FAILURE;
 	}
 
-	int exit_status = run_monitor_with_snmp(csv, csv_path, log, host, community,
-						mib_dir, interval, duration);
-	if (fclose(csv) != 0) {
-		perror("Chiusura CSV");
-		exit_status = EXIT_FAILURE;
+	if (pid == 0) {
+		/* Processo figlio: lancia telegram-dashboard */
+		/* Prova: ./build/telegram-dashboard, poi telegram-dashboard nel PATH */
+		execl("./build/telegram-dashboard", "telegram-dashboard", csv_path, NULL);
+		execlp("telegram-dashboard", "telegram-dashboard", csv_path, NULL);
+		/* Se exec fallisce, il processo figlio esce con exit code 127 */
+		perror("exec telegram-dashboard");
+		exit(EXIT_FAILURE);
 	}
-	return exit_status;
+
+	/* Processo padre: salva il PID e continua */
+	resources->telegram_monitor_pid = pid;
+	daemon_log_write(log, "Monitor Telegram avviato (PID: %d)", pid);
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Libera tutte le risorse aperte e chiude il log: ultimo passo del programma.
+ * @return Lo stato di uscita finale del programma.
+ */
+static int finish_program(daemon_resources_t *resources, int exit_status)
+{
+	int released_status = release_resources(resources, exit_status);
+	return close_log_file(resources->log, released_status);
+}
+
+/* ------------------------------------------------------------------ */
+/* Riga di comando                                                     */
+/* ------------------------------------------------------------------ */
+static options_result_t parse_options(int argc, char **argv, program_options_t *options)
+{
+	const char *option_string = "H:M:o:c:i:d:th";
+	int option = getopt(argc, argv, option_string);
+
+	while (option != -1) {
+		switch (option) {
+		case 'H':
+			options->host = optarg;
+			break;
+		case 'M':
+			options->mib_dir = optarg;
+			break;
+		case 'o':
+			options->csv_path = optarg;
+			break;
+		case 'i':
+			int interval_status = parse_positive_seconds(optarg, UINT_MAX,
+								     &options->interval);
+			if (interval_status != 0) {
+				fprintf(stderr, "Intervallo non valido: %s\n", optarg);
+				return OPTIONS_INVALID;
+			}
+			break;
+		case 'd':
+			int duration_status = parse_positive_seconds(optarg, UINT_MAX,
+								     &options->duration);
+			if (duration_status != 0) {
+				fprintf(stderr, "Durata non valida: %s\n", optarg);
+				return OPTIONS_INVALID;
+			}
+			break;
+		case 't':
+			options->enable_telegram_monitor = 1;
+			break;
+		case 'h':
+			print_usage(argv[0]);
+			return OPTIONS_HELP_SHOWN;
+		default:
+			print_usage(argv[0]);
+			return OPTIONS_INVALID;
+		}
+		option = getopt(argc, argv, option_string);
+	}
+
+	if (optind != argc) {
+		fprintf(stderr, "Argomenti non validi.\n");
+		return OPTIONS_INVALID;
+	}
+	return OPTIONS_OK;
+}
+
+/**
+ * Verifica che tutti i parametri SNMP v3 siano stati forniti.
+ * @return 0 se sono validi, -1 altrimenti dopo aver stampato l'errore.
+ */
+static int check_required_options(const program_options_t *options)
+{
+	if (options->host == NULL || options->host[0] == '\0') {
+		fprintf(stderr, "Imposta l'host con -H o nella variabile ECC_HOST.\n");
+		return -1;
+	}
+	if (options->snmp_user == NULL || options->snmp_user[0] == '\0') {
+		fprintf(stderr, "Imposta l'username SNMP con la variabile ECC800_SNMP_USER.\n");
+		return -1;
+	}
+	if (options->snmp_sec_level == NULL || options->snmp_sec_level[0] == '\0') {
+		fprintf(stderr, "Imposta il livello di sicurezza SNMP con ECC800_SNMP_SEC_LEVEL.\n");
+		return -1;
+	}
+	if (options->snmp_auth_proto == NULL || options->snmp_auth_proto[0] == '\0') {
+		fprintf(stderr, "Imposta il protocollo di autenticazione SNMP con ECC800_SNMP_AUTH_PROTO.\n");
+		return -1;
+	}
+	if (options->snmp_auth_pass == NULL || options->snmp_auth_pass[0] == '\0') {
+		fprintf(stderr, "Imposta la password di autenticazione SNMP con ECC800_SNMP_AUTH_PASS.\n");
+		return -1;
+	}
+	if (options->snmp_priv_proto == NULL || options->snmp_priv_proto[0] == '\0') {
+		fprintf(stderr, "Imposta il protocollo di encryption SNMP con ECC800_SNMP_PRIV_PROTO.\n");
+		return -1;
+	}
+	if (options->snmp_priv_pass == NULL || options->snmp_priv_pass[0] == '\0') {
+		fprintf(stderr, "Imposta la password di encryption SNMP con ECC800_SNMP_PRIV_PASS.\n");
+		return -1;
+	}
+	return 0;
+}
+
+/**
+ * Se -M non e stato indicato, usa la directory $HOME/MIB.
+ * @param mib_path Buffer che ospita il percorso costruito.
+ * @return 0 se options->mib_dir e valida, -1 in caso di errore.
+ */
+static int resolve_mib_dir(program_options_t *options, char *mib_path, size_t size)
+{
+	if (options->mib_dir != NULL) {
+		return 0;
+	}
+
+	const char *home = getenv("HOME");
+	if (home == NULL || home[0] == '\0') {
+		fprintf(stderr, "HOME non impostata: specifica la directory MIB con -M.\n");
+		return -1;
+	}
+
+	int written = snprintf(mib_path, size, "%s/MIB", home);
+	if (written < 0 || (size_t)written >= size) {
+		fprintf(stderr, "Percorso MIB troppo lungo.\n");
+		return -1;
+	}
+	options->mib_dir = mib_path;
+	return 0;
 }
 
 /**
@@ -648,94 +1364,124 @@ static int run_monitor_with_csv(daemon_log_t *log, const char *csv_path,
  */
 int main(int argc, char **argv)
 {
-	const char *host = DEFAULT_HOST;
-	const char *mib_dir = NULL;
-	const char *csv_path = NULL;
-	const char *community = getenv("ECC_COMMUNITY");
-	unsigned int interval = 1;
-	unsigned int duration = 0;
-	int option = getopt(argc, argv, "H:M:o:c:i:d:h");
+	program_options_t options = {
+		.host = getenv("ECC_HOST"),
+		.snmp_user = getenv("ECC800_SNMP_USER"),
+		.snmp_sec_level = getenv("ECC800_SNMP_SEC_LEVEL"),
+		.snmp_auth_proto = getenv("ECC800_SNMP_AUTH_PROTO"),
+		.snmp_auth_pass = getenv("ECC800_SNMP_AUTH_PASS"),
+		.snmp_priv_proto = getenv("ECC800_SNMP_PRIV_PROTO"),
+		.snmp_priv_pass = getenv("ECC800_SNMP_PRIV_PASS"),
+		.interval = 1,
+		.duration = 0,
+		.enable_telegram_monitor = 0,
+	};
 
-	while (option != -1) {
-		switch (option) {
-		case 'H':
-			host = optarg;
-			break;
-		case 'M':
-			mib_dir = optarg;
-			break;
-		case 'o':
-			csv_path = optarg;
-			break;
-		case 'c':
-			community = optarg;
-			break;
-		case 'i':
-			if (parse_positive_seconds(optarg, UINT_MAX, &interval) != 0) {
-				fprintf(stderr, "Intervallo non valido: %s\n", optarg);
-				return EXIT_FAILURE;
-			}
-			break;
-		case 'd':
-			if (parse_positive_seconds(optarg, UINT_MAX, &duration) != 0) {
-				fprintf(stderr, "Durata non valida: %s\n", optarg);
-				return EXIT_FAILURE;
-			}
-			break;
-		case 'h':
-			print_usage(argv[0]);
-			return EXIT_SUCCESS;
-		default:
-			print_usage(argv[0]);
-			return EXIT_FAILURE;
-		}
-		option = getopt(argc, argv, "H:M:o:c:i:d:h");
+	options_result_t parsed = parse_options(argc, argv, &options);
+	if (parsed == OPTIONS_HELP_SHOWN) {
+		return EXIT_SUCCESS;
 	}
-
-	if (optind != argc || host[0] == '\0') {
-		fprintf(stderr, "Argomenti non validi.\n");
+	if (parsed == OPTIONS_INVALID) {
 		return EXIT_FAILURE;
 	}
 
-	if (community == NULL || community[0] == '\0') {
-		fprintf(stderr, "Imposta la community con -c o nella variabile ECC_COMMUNITY.\n");
+	int options_status = check_required_options(&options);
+	if (options_status != 0) {
 		return EXIT_FAILURE;
 	}
 
 	char mib_path[PATH_SIZE];
-	if (mib_dir == NULL) {
-		const char *home = getenv("HOME");
-		if (home == NULL || home[0] == '\0') {
-			fprintf(stderr, "HOME non impostata: specifica la directory MIB con -M.\n");
-			return EXIT_FAILURE;
-		}
-		int n = snprintf(mib_path, sizeof(mib_path), "%s/MIB", home);
-		if (n < 0 || (size_t)n >= sizeof(mib_path)) {
-			fprintf(stderr, "Percorso MIB troppo lungo.\n");
-			return EXIT_FAILURE;
-		}
-		mib_dir = mib_path;
+	int mib_status = resolve_mib_dir(&options, mib_path, sizeof(mib_path));
+	if (mib_status != 0) {
+		return EXIT_FAILURE;
 	}
 
-	struct sigaction action = {0};
-	action.sa_handler = handle_stop_signal; // Quando ricevi SIGINT o SIGTERM, richiedi l'arresto
-	sigemptyset(&action.sa_mask); // Non bloccare altri segnali durante l'esecuzione del gestore
-	if (sigaction(SIGINT, &action, NULL) != 0 ||
-	    sigaction(SIGTERM, &action, NULL) != 0) {
+	int handlers_status = install_stop_handlers();
+	if (handlers_status != 0) {
 		perror("Installazione gestori segnali");
 		return EXIT_FAILURE;
 	}
 
-	//Avvia il logging del daemon
 	daemon_log_t log = {0};
-	if (daemon_log_open(&log) != 0)
+	int log_open_status = daemon_log_open(&log);
+	if (log_open_status != 0) {
 		return EXIT_FAILURE;
-
-	int exit_status = run_monitor_with_csv(&log, csv_path, host, community, mib_dir,
-					       interval, duration);
-	if (daemon_log_close(&log) != 0) {
-		perror("Chiusura log");
-		exit_status = EXIT_FAILURE;
 	}
-	return exit_status;
+	daemon_resources_t resources = {
+		.log = &log,
+		.telegram_monitor_pid = -1
+	};
+
+	char default_csv_path[sizeof(log.filepath)];
+	const char *csv_path = select_csv_path(&options, &log, default_csv_path,
+					       sizeof(default_csv_path));
+	if (csv_path == NULL) {
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
+	int csv_status = open_csv_file(&resources, csv_path);
+	if (csv_status != EXIT_SUCCESS)
+	{
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
+	int header_status = write_csv_header(resources.csv);
+	if (header_status != EXIT_SUCCESS)
+	{
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
+	int startup_status = log_startup(&log, options.host, csv_path);
+	if (startup_status != EXIT_SUCCESS)
+	{
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
+	int snmp_status = start_snmp_session(&resources, &options);
+	if (snmp_status != EXIT_SUCCESS)
+	{
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
+	char events_path[PATH_SIZE];
+	int events_path_status = select_events_path(&log, csv_path, events_path,
+						    sizeof(events_path));
+	if (events_path_status != EXIT_SUCCESS)
+	{
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
+	int events_status = open_events_file(&resources, events_path);
+	if (events_status != EXIT_SUCCESS)
+	{
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
+	print_output_paths(csv_path, &log, events_path);
+
+	if (options.enable_telegram_monitor)
+	{
+		int telegram_status = launch_telegram_monitor(&resources, csv_path, &log);
+		if (telegram_status != EXIT_SUCCESS)
+		{
+			return finish_program(&resources, EXIT_FAILURE);
+		}
+	}
+
+	monitor_t monitor = {
+		.csv = resources.csv,
+		.events = resources.events,
+		.log = &log,
+		.interval = options.interval,
+		.duration = options.duration,
+	};
+	int prepare_status = prepare_monitor(&monitor);
+	if (prepare_status != EXIT_SUCCESS)
+	{
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
+	int sampling_status = run_sampling_loop(&monitor);
+	int stop_status = log_stop_reason(&log, sampling_status);
+	return finish_program(&resources, stop_status);
 }

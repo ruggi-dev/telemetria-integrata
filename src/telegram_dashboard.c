@@ -164,8 +164,9 @@ static int parse_csv_line(char *line, char *fields[CSV_FIELDS])
 	char *cursor = line;
 
 	for (size_t i = 0; i < CSV_FIELDS; i++) {
-		if (*cursor != '"')
+		if (*cursor != '"') {
 			return -1;
+		}
 		cursor++;
 		char *destination = cursor;
 		fields[i] = destination;
@@ -180,12 +181,14 @@ static int parse_csv_line(char *line, char *fields[CSV_FIELDS])
 			}
 			*destination++ = *cursor++;
 		}
-		if (!closed)
+		if (!closed) {
 			return -1;
+		}
 		char delimiter = *cursor;
 		char expected_delimiter = i + 1 == CSV_FIELDS ? '\n' : ',';
-		if (delimiter != expected_delimiter)
+		if (delimiter != expected_delimiter) {
 			return -1;
+		}
 		*destination = '\0';
 		cursor++;
 	}
@@ -203,8 +206,9 @@ static int read_csv_row(csv_reader_t *reader, char *line,
 {
 	char *fields[CSV_FIELDS];
 	int status = parse_csv_line(line, fields);
-	if (status != 0)
+	if (status != 0) {
 		return -1;
+	}
 
 	if (strcmp(fields[CSV_SOURCE], "alarm") == 0) {
 		int valid_event = strcmp(fields[CSV_METRIC], "NUOVO") == 0 ||
@@ -216,44 +220,52 @@ static int read_csv_row(csv_reader_t *reader, char *line,
 	int is_system = strcmp(fields[CSV_SOURCE], "system") == 0;
 	int is_cpu = strcmp(fields[CSV_METRIC], "cpu_usage") == 0;
 	if (is_system && is_cpu) {
-		if (reader->next_row != 0)
+		if (reader->next_row != 0) {
 			return -1;
+		}
 		memset(&reader->current, 0, sizeof(reader->current));
 		reader->next_row = 0;
 		status = copy_text(reader->current.timestamp, sizeof(reader->current.timestamp),
 				   fields[CSV_TIMESTAMP]);
-		if (status != 0)
+		if (status != 0) {
 			return -1;
+		}
 	}
 
 	size_t row = reader->next_row;
 	const size_t total_rows = FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT +
 		ALARM_COUNT_METRIC_COUNT;
-	if (row >= total_rows)
+	if (row >= total_rows) {
 		return -1;
+	}
 	int timestamp_matches = strcmp(fields[CSV_TIMESTAMP], reader->current.timestamp) == 0;
-	if (!timestamp_matches)
+	if (!timestamp_matches) {
 		return -1;
-	if (row == SYSTEM_CPU && (!is_system || !is_cpu))
+	}
+	if (row == SYSTEM_CPU && (!is_system || !is_cpu)) {
 		return -1;
+	}
 	if (row == SYSTEM_IO) {
 		int is_io = strcmp(fields[CSV_METRIC], "io_throughput") == 0;
-		if (!is_system || !is_io)
+		if (!is_system || !is_io) {
 			return -1;
+		}
 	}
 	if (row >= SYSTEM_METRIC_COUNT &&
 	    row < SYSTEM_METRIC_COUNT + FUSION_SENSOR_COUNT) {
 		int is_snmp = strcmp(fields[CSV_SOURCE], "snmp") == 0;
 		const char *expected_oid = sensor_oids[row - SYSTEM_METRIC_COUNT];
 		int oid_matches = strcmp(fields[CSV_METRIC], expected_oid) == 0;
-		if (!is_snmp || !oid_matches)
+		if (!is_snmp || !oid_matches) {
 			return -1;
+		}
 	} else if (row >= SYSTEM_METRIC_COUNT + FUSION_SENSOR_COUNT) {
 		size_t alarm_index = row - SYSTEM_METRIC_COUNT - FUSION_SENSOR_COUNT;
 		int is_system = strcmp(fields[CSV_SOURCE], "system") == 0;
 		if (!is_system || strcmp(fields[CSV_METRIC],
-					 alarm_count_metrics[alarm_index]) != 0)
+					 alarm_count_metrics[alarm_index]) != 0) {
 			return -1;
+		}
 	}
 
 	dashboard_value_t *value = &reader->current.values[row];
@@ -263,14 +275,17 @@ static int read_csv_row(csv_reader_t *reader, char *line,
 		double number = strtod(fields[CSV_VALUE], &end);
 		int invalid_number = errno != 0 || end == fields[CSV_VALUE] ||
 			*end != '\0' || !isfinite(number);
-		if (invalid_number)
+		if (invalid_number) {
 			return -1;
+		}
 		status = copy_text(value->value, sizeof(value->value), fields[CSV_VALUE]);
-		if (status != 0)
+		if (status != 0) {
 			return -1;
+		}
 		status = copy_text(value->unit, sizeof(value->unit), fields[CSV_UNIT]);
-		if (status != 0)
+		if (status != 0) {
 			return -1;
+		}
 		value->available = 1;
 	} else if (fields[CSV_VALUE][0] != '\0') {
 		return -1;
@@ -342,8 +357,9 @@ if (S_ISREG(file_info.st_mode)) // Controlla se il file è un file regolare.
 			result = -1;
 			break;
 		}
-		if (result != 0)
+		if (result != 0) {
 			break;
+		}
 		position = ftello(csv);
 		if (position < 0) {
 			perror("Posizione CSV");
@@ -367,8 +383,9 @@ static int append_text(char *buffer, size_t size, size_t *used,
 	va_start(args, format);
 	int length = vsnprintf(buffer + *used, size - *used, format, args);
 	va_end(args);
-	if (length < 0 || (size_t)length >= size - *used)
+	if (length < 0 || (size_t)length >= size - *used) {
 		return -1;
+	}
 	*used += (size_t)length;
 	return 0;
 }
@@ -378,8 +395,9 @@ static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS
 	const char marker[] = " | ora ECC800: ";
 	const char *time_marker = NULL;
 	for (const char *match = strstr(fields[CSV_VALUE], marker);
-	     match != NULL; match = strstr(match + 1, marker))
+	     match != NULL; match = strstr(match + 1, marker)) {
 		time_marker = match;
+	}
 	int is_returned = strcmp(fields[CSV_METRIC], "RIENTRATO") == 0;
 	const char *start = "non disponibile";
 	const char *description_end = fields[CSV_VALUE] + strlen(fields[CSV_VALUE]);
@@ -389,20 +407,24 @@ static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS
 		const char *position = NULL;
 		for (const char *match = strstr(fields[CSV_VALUE], " | posizione ");
 		     match != NULL && match < time_marker;
-		     match = strstr(match + 1, " | posizione "))
+		     match = strstr(match + 1, " | posizione ")) {
 			position = match;
+		}
 		if (!is_returned && position != NULL) {
 			const char *detected = strstr(position, " | rilevato: ");
-			if (detected != NULL && detected < time_marker)
+			if (detected != NULL && detected < time_marker) {
 				description_end = detected;
+			}
 		}
-		if (*start == '\0')
+		if (*start == '\0') {
 			start = "non disponibile";
+		}
 	}
 	char description[ALARM_HISTORY_ENTRY_SIZE];
 	size_t description_length = (size_t)(description_end - fields[CSV_VALUE]);
-	if (description_length >= sizeof(description))
+	if (description_length >= sizeof(description)) {
 		return -1;
+	}
 	memcpy(description, fields[CSV_VALUE], description_length);
 	description[description_length] = '\0';
 
@@ -422,14 +444,16 @@ static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS
 
 	char *position = NULL;
 	for (char *match = strstr(text, " | posizione "); match != NULL;
-	     match = strstr(match + 1, " | posizione "))
+	     match = strstr(match + 1, " | posizione ")) {
 		position = match;
+	}
 	if (position != NULL) {
 		char *number = position + strlen(" | posizione ");
 		int valid_position = *number != '\0';
 		for (char *p = number; *p != '\0'; p++) {
-			if (*p < '0' || *p > '9')
+			if (*p < '0' || *p > '9') {
 				valid_position = 0;
+			}
 		}
 		if (valid_position) {
 			*position = '\0';
@@ -440,16 +464,17 @@ static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS
 	}
 
 	const char *indicator = "⚪";
-	if (is_returned)
+	if (is_returned) {
 		indicator = "🟢";
-	else if (level != NULL && strcmp(level, "Critical") == 0)
+	} else if (level != NULL && strcmp(level, "Critical") == 0) {
 		indicator = "🔴";
-	else if (level != NULL && strcmp(level, "Major") == 0)
+	} else if (level != NULL && strcmp(level, "Major") == 0) {
 		indicator = "🟠";
-	else if (level != NULL && strcmp(level, "Minor") == 0)
+	} else if (level != NULL && strcmp(level, "Minor") == 0) {
 		indicator = "🟡";
-	else if (level != NULL && strcmp(level, "Warning") == 0)
+	} else if (level != NULL && strcmp(level, "Warning") == 0) {
 		indicator = "🔵";
+	}
 
 	size_t used = 0;
 	if (append_text(buffer, size, &used, "%s %s", indicator, fields[CSV_METRIC]) != 0 ||
@@ -460,8 +485,9 @@ static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS
 	    (is_returned && append_text(buffer, size, &used, "\nRientro rilevato: %s",
 					fields[CSV_TIMESTAMP]) != 0) ||
 	    (!is_returned && time_marker == NULL &&
-	     append_text(buffer, size, &used, "\nRilevato: %s", fields[CSV_TIMESTAMP]) != 0))
+	     append_text(buffer, size, &used, "\nRilevato: %s", fields[CSV_TIMESTAMP]) != 0)) {
 		return -1;
+	}
 	return 0;
 }
 
@@ -490,14 +516,16 @@ static int format_alarm_history(const char *csv_path, char *buffer, size_t size)
 	char *fields[CSV_FIELDS];
 	int status = 0;
 	while ((length = getline(&line, &capacity, csv)) >= 0) {
-		if (length == 0 || line[length - 1] != '\n')
+		if (length == 0 || line[length - 1] != '\n') {
 			break;
+		}
 		if (parse_csv_line(line, fields) != 0) {
 			status = -1;
 			break;
 		}
-		if (strcmp(fields[CSV_SOURCE], "alarm") != 0)
+		if (strcmp(fields[CSV_SOURCE], "alarm") != 0) {
 			continue;
+		}
 		int valid_event = strcmp(fields[CSV_METRIC], "NUOVO") == 0 ||
 			strcmp(fields[CSV_METRIC], "RIENTRATO") == 0;
 		if (!valid_event || fields[CSV_VALUE][0] == '\0' ||
@@ -510,32 +538,38 @@ static int format_alarm_history(const char *csv_path, char *buffer, size_t size)
 			break;
 		}
 		next = (next + 1) % ALARM_HISTORY_LIMIT;
-		if (count < ALARM_HISTORY_LIMIT)
+		if (count < ALARM_HISTORY_LIMIT) {
 			count++;
+		}
 	}
-	if (ferror(csv))
+	if (ferror(csv)) {
 		status = -1;
+	}
 	free(line);
-	if (fclose(csv) != 0)
+	if (fclose(csv) != 0) {
 		status = -1;
+	}
 	if (status != 0) {
 		fprintf(stderr, "Lettura CSV non valida durante lo storico allarmi.\n");
 		return -1;
 	}
 
 	size_t used = 0;
-	if (count == 0)
+	if (count == 0) {
 		return append_text(buffer, size, &used,
 				   "📋 Storico allarmi\nNessun evento nel CSV.\n");
+	}
 	if (append_text(buffer, size, &used, "📋 Storico allarmi · ultimi %zu\n",
-			count) != 0)
+			count) != 0) {
 		return -1;
+	}
 	size_t first = (next + ALARM_HISTORY_LIMIT - count) % ALARM_HISTORY_LIMIT;
 	for (size_t i = 0; i < count; i++) {
 		size_t index = (first + i) % ALARM_HISTORY_LIMIT;
 		if (append_text(buffer, size, &used, i == 0 ? "\n%s" : "\n\n%s",
-				entries[index]) != 0)
+				entries[index]) != 0) {
 			return -1;
+		}
 	}
 	return 0;
 }
@@ -543,8 +577,9 @@ static int format_alarm_history(const char *csv_path, char *buffer, size_t size)
 static int append_value(char *buffer, size_t size, size_t *used,
 			const char *label, const dashboard_value_t *value)
 {
-	if (!value->available)
+	if (!value->available) {
 		return append_text(buffer, size, used, "%s: non disponibile\n", label);
+	}
 	const char *unit = strcmp(value->unit, "C") == 0 ? "°C" : value->unit;
 	return append_text(buffer, size, used, "%s: %.2f %s\n", label,
 			   strtod(value->value, NULL), unit);
@@ -556,8 +591,9 @@ static int append_sensors(char *buffer, size_t size, size_t *used,
 	for (size_t i = first; i < end; i++) {
 		const dashboard_value_t *value = &sample->values[i + SYSTEM_METRIC_COUNT];
 		int status = append_value(buffer, size, used, sensor_labels[i], value);
-		if (status != 0)
+		if (status != 0) {
 			return -1;
+		}
 	}
 	return 0;
 }
@@ -567,8 +603,9 @@ static int append_system(char *buffer, size_t size, size_t *used,
 {
 	if (append_text(buffer, size, used, "🖥 SISTEMA LOCALE\n") != 0 ||
 	    append_value(buffer, size, used, "CPU", &sample->values[SYSTEM_CPU]) != 0 ||
-	    append_value(buffer, size, used, "I/O dischi", &sample->values[SYSTEM_IO]) != 0)
+	    append_value(buffer, size, used, "I/O dischi", &sample->values[SYSTEM_IO]) != 0) {
 		return -1;
+	}
 	return 0;
 }
 
@@ -578,8 +615,9 @@ static int append_temperatures(char *buffer, size_t size, size_t *used,
 	if (append_text(buffer, size, used, "🌡 TEMPERATURE\n") != 0 ||
 	    append_sensors(buffer, size, used, sample, 0, SENSOR_PSU_START) != 0 ||
 	    append_sensors(buffer, size, used, sample, SENSOR_ENVIRONMENT_START,
-			   SENSOR_UPS_START) != 0)
+			   SENSOR_UPS_START) != 0) {
 		return -1;
+	}
 	return 0;
 }
 
@@ -590,16 +628,18 @@ static int append_power(char *buffer, size_t size, size_t *used,
 	    append_sensors(buffer, size, used, sample, SENSOR_PSU_START,
 			   SENSOR_ENVIRONMENT_START) != 0 ||
 	    append_sensors(buffer, size, used, sample, SENSOR_UPS_START,
-			   FUSION_SENSOR_COUNT) != 0)
+			   FUSION_SENSOR_COUNT) != 0) {
 		return -1;
+	}
 	return 0;
 }
 
 static int append_alarm_count(char *buffer, size_t size, size_t *used,
 			      const char *label, const dashboard_value_t *value)
 {
-	if (!value->available)
+	if (!value->available) {
 		return append_text(buffer, size, used, "%s: non disponibile\n", label);
+	}
 	return append_text(buffer, size, used, "%s: %.0f\n", label,
 			   strtod(value->value, NULL));
 }
@@ -613,8 +653,9 @@ static int format_dashboard(char *buffer, size_t size, const dashboard_sample_t 
 	    append_text(buffer, size, &used, "\n") != 0 ||
 	    append_temperatures(buffer, size, &used, sample) != 0 ||
 	    append_text(buffer, size, &used, "\n") != 0 ||
-	    append_power(buffer, size, &used, sample) != 0)
+	    append_power(buffer, size, &used, sample) != 0) {
 		return -1;
+	}
 	size_t alarms = FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT;
 	if (append_text(buffer, size, &used, "\n🚨 ALLARMI ATTIVI\n") != 0 ||
 	    append_alarm_count(buffer, size, &used, "🔴 Critical",
@@ -622,8 +663,9 @@ static int format_dashboard(char *buffer, size_t size, const dashboard_sample_t 
 	    append_alarm_count(buffer, size, &used, "🟠 Major",
 			       &sample->values[alarms + ALARM_MAJOR]) != 0 ||
 	    append_alarm_count(buffer, size, &used, "🟡 Minor",
-			       &sample->values[alarms + ALARM_MINOR]) != 0)
+			       &sample->values[alarms + ALARM_MINOR]) != 0) {
 		return -1;
+	}
 	return 0;
 }
 
@@ -631,18 +673,23 @@ static int format_live_view(char *buffer, size_t size, dashboard_view_t view,
 			    const dashboard_sample_t *sample, int have_sample)
 {
 	size_t used = 0;
-	if (!have_sample)
+	if (!have_sample) {
 		return append_text(buffer, size, &used,
 				   "⌛ Campione non ancora disponibile; la vista si aggiornera automaticamente.");
+	}
 	if (append_text(buffer, size, &used, "📊 FUSIONMODULE 800\nCampione: %s\n\n",
-			sample->timestamp) != 0)
+			sample->timestamp) != 0) {
 		return -1;
-	if (view == VIEW_TEMPERATURE)
+	}
+	if (view == VIEW_TEMPERATURE) {
 		return append_temperatures(buffer, size, &used, sample);
-	if (view == VIEW_POWER)
+	}
+	if (view == VIEW_POWER) {
 		return append_power(buffer, size, &used, sample);
-	if (view == VIEW_SYSTEM)
+	}
+	if (view == VIEW_SYSTEM) {
 		return append_system(buffer, size, &used, sample);
+	}
 	fprintf(stderr, "Vista dashboard non valida.\n");
 	return -1;
 }
@@ -650,11 +697,13 @@ static int format_live_view(char *buffer, size_t size, dashboard_view_t view,
 static size_t receive_response(char *data, size_t size, size_t count, void *context)
 {
 	response_t *response = context;
-	if (size != 0 && count > SIZE_MAX / size)
+	if (size != 0 && count > SIZE_MAX / size) {
 		return 0;
+	}
 	size_t bytes = size * count;
-	if (bytes >= sizeof(response->data) - response->length)
+	if (bytes >= sizeof(response->data) - response->length) {
 		return 0;
+	}
 	memcpy(response->data + response->length, data, bytes);
 	response->length += bytes;
 	response->data[response->length] = '\0';
@@ -664,14 +713,17 @@ static size_t receive_response(char *data, size_t size, size_t count, void *cont
 static int add_form_field(curl_mime *form, const char *name, const char *value)
 {
 	curl_mimepart *part = curl_mime_addpart(form);
-	if (part == NULL)
+	if (part == NULL) {
 		return -1;
+	}
 	CURLcode status = curl_mime_name(part, name);
-	if (status != CURLE_OK)
+	if (status != CURLE_OK) {
 		return -1;
+	}
 	status = curl_mime_data(part, value, CURL_ZERO_TERMINATED);
-	if (status != CURLE_OK)
+	if (status != CURLE_OK) {
 		return -1;
+	}
 	return 0;
 }
 
@@ -685,8 +737,9 @@ static telegram_result_t parse_telegram_response(const char *text, long status,
 	int root_is_object = root != NULL && json_object_is_type(root, json_type_object);
 	if (!root_is_object) {
 		fprintf(stderr, "Telegram: risposta JSON non valida (HTTP %ld).\n", status);
-		if (root != NULL)
+		if (root != NULL) {
 			json_object_put(root);
+		}
 		return TELEGRAM_ERROR;
 	}
 	int request_accepted = status == 200 &&
@@ -712,8 +765,9 @@ static telegram_result_t parse_telegram_response(const char *text, long status,
 		const char *message = "";
 		int has_description = json_object_object_get_ex(root, "description", &description) &&
 			json_object_is_type(description, json_type_string);
-		if (has_description)
+		if (has_description) {
 			message = json_object_get_string(description);
+		}
 		int edit_rejected = *message_id != 0 && status == 400;
 		int message_unchanged = edit_rejected &&
 			strstr(message, "message is not modified") != NULL;
@@ -730,13 +784,15 @@ static telegram_result_t parse_telegram_response(const char *text, long status,
 			json_object_is_type(value, json_type_int);
 		if (has_retry_delay) {
 			int64_t delay = json_object_get_int64(value);
-			if (delay > 0 && delay <= UINT32_MAX)
+			if (delay > 0 && delay <= UINT32_MAX) {
 				*retry_seconds = (unsigned int)delay;
+			}
 		}
 	}
-	if (outcome == TELEGRAM_ERROR)
+	if (outcome == TELEGRAM_ERROR) {
 		fprintf(stderr, "Telegram: richiesta non riuscita (HTTP %ld); nuovo tentativo tra %u secondi.\n",
 			status, *retry_seconds);
+	}
 	json_object_put(root);
 	return outcome;
 }
@@ -745,15 +801,18 @@ static int prepare_telegram_form(curl_mime *form, const char *chat_id,
 				 const char *text, const char *message_id)
 {
 	int status = add_form_field(form, "chat_id", chat_id);
-	if (status != 0)
+	if (status != 0) {
 		return -1;
+	}
 	status = add_form_field(form, "text", text);
-	if (status != 0)
+	if (status != 0) {
 		return -1;
+	}
 	if (message_id != NULL) {
 		status = add_form_field(form, "message_id", message_id);
-		if (status != 0)
+		if (status != 0) {
 			return -1;
+		}
 	}
 	return 0;
 }
@@ -762,31 +821,38 @@ static CURLcode configure_curl(CURL *curl, const char *url, curl_mime *form,
 			       response_t *response)
 {
 	CURLcode status = curl_easy_setopt(curl, CURLOPT_URL, url);
-	if (status != CURLE_OK)
+	if (status != CURLE_OK) {
 		return status;
+	}
 	status = curl_easy_setopt(curl, CURLOPT_MIMEPOST, form);
-	if (status != CURLE_OK)
+	if (status != CURLE_OK) {
 		return status;
+	}
 	status = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_response);
-	if (status != CURLE_OK)
+	if (status != CURLE_OK) {
 		return status;
+	}
 	status = curl_easy_setopt(curl, CURLOPT_WRITEDATA, response);
-	if (status != CURLE_OK)
+	if (status != CURLE_OK) {
 		return status;
+	}
 	status = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 2L);
-	if (status != CURLE_OK)
+	if (status != CURLE_OK) {
 		return status;
+	}
 	status = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
-	if (status != CURLE_OK)
+	if (status != CURLE_OK) {
 		return status;
+	}
 	return curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 }
 
 static void record_telegram_transport(telegram_connection_t *connection, CURLcode status)
 {
 	if (status == CURLE_OK) {
-		if (connection->connected < 0 && connection->announced)
+		if (connection->connected < 0 && connection->announced) {
 			fprintf(stderr, "Telegram: comunicazione ripristinata.\n");
+		}
 		connection->connected = 1;
 		return;
 	}
@@ -805,22 +871,25 @@ static void record_telegram_transport(telegram_connection_t *connection, CURLcod
 static int defer_rate_limited_request(telegram_connection_t *connection,
 				      unsigned int *retry_seconds)
 {
-	if (connection->retry_after_until <= 0)
+	if (connection->retry_after_until <= 0) {
 		return 0;
+	}
 	double now;
 	if (monotonic_seconds(&now) != 0) {
 		perror("Orologio monotono");
 		return -1;
 	}
 	double remaining = connection->retry_after_until - now;
-	if (remaining <= 0)
+	if (remaining <= 0) {
 		return 0;
-	if (remaining >= UINT32_MAX)
+	}
+	if (remaining >= UINT32_MAX) {
 		*retry_seconds = UINT32_MAX;
-	else {
+	} else {
 		*retry_seconds = (unsigned int)remaining;
-		if ((double)*retry_seconds < remaining)
+		if ((double)*retry_seconds < remaining) {
 			(*retry_seconds)++;
+		}
 	}
 	return 1;
 }
@@ -834,8 +903,9 @@ static int remember_rate_limit(telegram_connection_t *connection,
 		return -1;
 	}
 	double deadline = now + retry_seconds;
-	if (deadline > connection->retry_after_until)
+	if (deadline > connection->retry_after_until) {
 		connection->retry_after_until = deadline;
+	}
 	return 0;
 }
 
@@ -860,8 +930,9 @@ static telegram_result_t perform_telegram_request(CURL *curl, response_t *respon
 
 	telegram_result_t result = parse_telegram_response(response->data, http_status,
 							   message_id, retry_seconds);
-	if (http_status == 429 && remember_rate_limit(connection, *retry_seconds) != 0)
+	if (http_status == 429 && remember_rate_limit(connection, *retry_seconds) != 0) {
 		return TELEGRAM_ERROR;
+	}
 	return result;
 }
 
@@ -870,8 +941,9 @@ static telegram_result_t send_dashboard(const char *api_base, const char *token,
 					int64_t *message_id, unsigned int *retry_seconds,
 					telegram_connection_t *connection)
 {
-	if (defer_rate_limited_request(connection, retry_seconds) != 0)
+	if (defer_rate_limited_request(connection, retry_seconds) != 0) {
 		return TELEGRAM_ERROR;
+	}
 	char url[512], id[32];
 	const char *method = *message_id == 0 ? "sendMessage" : "editMessageText";
 	int length = snprintf(url, sizeof(url), "%s/bot%s/%s", api_base, token, method);
@@ -925,8 +997,9 @@ static int send_alarm_history(const char *api_base, const char *token,
 			const char *boundary = NULL;
 			for (const char *match = strstr(cursor, "\n\n");
 			     match != NULL && (size_t)(match - cursor) < DASHBOARD_SIZE;
-			     match = strstr(match + 2, "\n\n"))
+			     match = strstr(match + 2, "\n\n")) {
 				boundary = match;
+			}
 			if (boundary == NULL || boundary == cursor) {
 				fprintf(stderr, "Telegram: evento di allarme troppo lungo.\n");
 				return -2;
@@ -939,8 +1012,9 @@ static int send_alarm_history(const char *api_base, const char *token,
 		message[length] = '\0';
 		int64_t message_id = 0;
 		if (send_dashboard(api_base, token, chat_id, message, &message_id,
-				   retry_seconds, connection) != TELEGRAM_ACCEPTED)
+				   retry_seconds, connection) != TELEGRAM_ACCEPTED) {
 			return -1;
+		}
 		cursor = next;
 		history->position = (size_t)(cursor - history->text);
 		remaining = strlen(cursor);
@@ -951,8 +1025,9 @@ static int send_alarm_history(const char *api_base, const char *token,
 static int is_command(const char *text, const char *command)
 {
 	size_t command_length = strlen(command);
-	if (strncmp(text, command, command_length) != 0)
+	if (strncmp(text, command, command_length) != 0) {
 		return 0;
+	}
 	char next = text[command_length];
 	return next == '\0' || next == '@' || next == ' ' || next == '\t';
 }
@@ -965,8 +1040,9 @@ static void read_retry_delay(struct json_object *root, unsigned int *retry_secon
 	    json_object_object_get_ex(parameters, "retry_after", &retry_after) &&
 	    json_object_is_type(retry_after, json_type_int)) {
 		int64_t delay = json_object_get_int64(retry_after);
-		if (delay > 0 && delay <= UINT32_MAX)
+		if (delay > 0 && delay <= UINT32_MAX) {
 			*retry_seconds = (unsigned int)delay;
+		}
 	}
 }
 
@@ -985,8 +1061,9 @@ static int process_telegram_updates(const char *body, long http_status,
 	struct json_object *updates = NULL;
 	if (root == NULL || !json_object_is_type(root, json_type_object)) {
 		fprintf(stderr, "Telegram: risposta getUpdates non valida.\n");
-		if (root != NULL)
+		if (root != NULL) {
 			json_object_put(root);
+		}
 		return -1;
 	}
 	if (http_status != 200 ||
@@ -1022,8 +1099,9 @@ static int process_telegram_updates(const char *body, long http_status,
 			json_object_put(root);
 			return -1;
 		}
-		if (update_id < *offset)
+		if (update_id < *offset) {
 			continue;
+		}
 
 		struct json_object *message = NULL;
 		struct json_object *chat = NULL;
@@ -1045,12 +1123,13 @@ static int process_telegram_updates(const char *body, long http_status,
 			dashboard_view_t requested_view = VIEW_NONE;
 			int format_status = 0;
 			int is_history = 0;
-			if (is_command(message_text, "/temperatura"))
+			if (is_command(message_text, "/temperatura")) {
 				requested_view = VIEW_TEMPERATURE;
-			else if (is_command(message_text, "/alimentazione"))
+			} else if (is_command(message_text, "/alimentazione")) {
 				requested_view = VIEW_POWER;
-			else if (is_command(message_text, "/sistema"))
+			} else if (is_command(message_text, "/sistema")) {
 				requested_view = VIEW_SYSTEM;
+			}
 			if (requested_view != VIEW_NONE) {
 				format_status = format_live_view(reply, sizeof(reply), requested_view,
 								 latest, have_sample);
@@ -1071,11 +1150,12 @@ static int process_telegram_updates(const char *body, long http_status,
 					}
 				}
 			} else if (is_command(message_text, "/dashboard")) {
-				if (have_sample)
+				if (have_sample) {
 					format_status = format_dashboard(reply, sizeof(reply), latest);
-				else
+				} else {
 					format_status = copy_text(reply, sizeof(reply),
 								  "Campione non ancora disponibile.");
+				}
 			} else if (is_command(message_text, "/aiuto") ||
 				   is_command(message_text, "/start")) {
 				format_status = copy_text(reply, sizeof(reply), command_help);
@@ -1091,19 +1171,21 @@ static int process_telegram_updates(const char *body, long http_status,
 			}
 			int64_t response_message_id = 0;
 			int send_status = 0;
-			if (is_history)
+			if (is_history) {
 				send_status = send_alarm_history(api_base, token, chat_id, history,
 								 retry_seconds, connection);
-			else if (send_dashboard(api_base, token, chat_id, reply,
+			} else if (send_dashboard(api_base, token, chat_id, reply,
 						&response_message_id, retry_seconds,
-						connection) != TELEGRAM_ACCEPTED)
+						connection) != TELEGRAM_ACCEPTED) {
 				send_status = -1;
+			}
 			if (send_status != 0) {
 				json_object_put(root);
 				return send_status;
 			}
-			if (is_history)
+			if (is_history) {
 				history->active = 0;
+			}
 			if (requested_view != VIEW_NONE) {
 				live_view->view = requested_view;
 				live_view->message_id = response_message_id;
@@ -1131,8 +1213,9 @@ static int poll_telegram_updates(const char *api_base, const char *token,
 				live_view_t *live_view, history_delivery_t *history,
 				double now)
 {
-	if (defer_rate_limited_request(connection, retry_seconds) != 0)
+	if (defer_rate_limited_request(connection, retry_seconds) != 0) {
 		return -1;
+	}
 	char url[512];
 	int length = snprintf(url, sizeof(url),
 			      "%s/bot%s/getUpdates?offset=%" PRId64 "&timeout=0",
@@ -1148,16 +1231,21 @@ static int poll_telegram_updates(const char *api_base, const char *token,
 	}
 	response_t response = {0};
 	CURLcode curl_status = curl_easy_setopt(curl, CURLOPT_URL, url);
-	if (curl_status == CURLE_OK)
+	if (curl_status == CURLE_OK) {
 		curl_status = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_response);
-	if (curl_status == CURLE_OK)
+	}
+	if (curl_status == CURLE_OK) {
 		curl_status = curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-	if (curl_status == CURLE_OK)
+	}
+	if (curl_status == CURLE_OK) {
 		curl_status = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 2L);
-	if (curl_status == CURLE_OK)
+	}
+	if (curl_status == CURLE_OK) {
 		curl_status = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
-	if (curl_status == CURLE_OK)
+	}
+	if (curl_status == CURLE_OK) {
 		curl_status = curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	}
 	if (curl_status != CURLE_OK) {
 		fprintf(stderr, "Telegram: configurazione getUpdates fallita: %s\n",
 			curl_easy_strerror(curl_status));
@@ -1183,8 +1271,9 @@ static int poll_telegram_updates(const char *api_base, const char *token,
 					      chat_id, authorized_chat_id, csv_path,
 					      offset, retry_seconds, connection, latest,
 					      have_sample, live_view, history, now);
-	if (http_status == 429 && remember_rate_limit(connection, *retry_seconds) != 0)
+	if (http_status == 429 && remember_rate_limit(connection, *retry_seconds) != 0) {
 		return -1;
+	}
 	return result;
 }
 
@@ -1232,8 +1321,9 @@ static int format_legacy_alarm_event(char *line, const char *csv_path,
 	} else {
 		length = getline(&row, &capacity, csv);
 		while (length >= 0) {
-			if (length == 0 || row[length - 1] != '\n')
+			if (length == 0 || row[length - 1] != '\n') {
 				break;
+			}
 			char *fields[CSV_FIELDS];
 			if (parse_csv_line(row, fields) != 0) {
 				status = -1;
@@ -1252,10 +1342,12 @@ static int format_legacy_alarm_event(char *line, const char *csv_path,
 			length = getline(&row, &capacity, csv);
 		}
 	}
-	if (ferror(csv))
+	if (ferror(csv)) {
 		status = -1;
-	if (fclose(csv) != 0)
+	}
+	if (fclose(csv) != 0) {
 		status = -1;
+	}
 	free(row);
 	if (status != 0 || !found) {
 		fprintf(stderr, "Impossibile associare l'evento precedente al CSV.\n");
@@ -1289,8 +1381,9 @@ static int format_current_alarm_event(char *line, char *text, size_t size)
 
 	char *position = NULL;
 	for (char *match = strstr(description, " | posizione "); match != NULL;
-	     match = strstr(match + 1, " | posizione "))
+	     match = strstr(match + 1, " | posizione ")) {
 		position = match;
+	}
 	const char *detection_marker = strcmp(event, "RIENTRATO") == 0 ?
 		" | Rientro rilevato: " : " | Rilevato: ";
 	char *detected = position != NULL ? strstr(position, detection_marker) : NULL;
@@ -1303,8 +1396,9 @@ static int format_current_alarm_event(char *line, char *text, size_t size)
 	char value[DASHBOARD_SIZE];
 	int written = snprintf(value, sizeof(value), "%s | %s | %s | ora ECC800: %s",
 			       index, level, description, start);
-	if (written < 0 || (size_t)written >= sizeof(value))
+	if (written < 0 || (size_t)written >= sizeof(value)) {
 		return -1;
+	}
 	char *fields[CSV_FIELDS] = {0};
 	fields[CSV_TIMESTAMP] = detection_time;
 	fields[CSV_METRIC] = event;
@@ -1314,8 +1408,9 @@ static int format_current_alarm_event(char *line, char *text, size_t size)
 
 static int read_alarm_event(FILE *events, const char *csv_path, char *text, size_t size)
 {
-	if (events == NULL)
+	if (events == NULL) {
 		return 0;
+	}
 	clearerr(events);
 	char *line = NULL;
 	size_t capacity = 0;
@@ -1329,18 +1424,20 @@ static int read_alarm_event(FILE *events, const char *csv_path, char *text, size
 		}
 		return 0;
 	}
-	while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'))
+	while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
 		line[--length] = '\0';
+	}
 	if (length == 0 || (size_t)length >= size) {
 		free(line);
 		fprintf(stderr, "Evento allarme vuoto o troppo lungo.\n");
 		return -1;
 	}
 	int status;
-	if (strncmp(line, "Inizio ECC800: ", 15) == 0)
+	if (strncmp(line, "Inizio ECC800: ", 15) == 0) {
 		status = format_current_alarm_event(line, text, size);
-	else
+	} else {
 		status = format_legacy_alarm_event(line, csv_path, text, size);
+	}
 	free(line);
 	return status == 0 ? 1 : -1;
 }
@@ -1348,8 +1445,9 @@ static int read_alarm_event(FILE *events, const char *csv_path, char *text, size
 static int monotonic_seconds(double *seconds)
 {
 	struct timespec now;
-	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
 		return -1;
+	}
 	*seconds = (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
 	return 0;
 }
@@ -1359,8 +1457,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 			 const char *chat_id, int64_t authorized_chat_id)
 {
 
-	if (validate_sensor_labels() != 0)
+	if (validate_sensor_labels() != 0) {
 		return -1;
+	}
 
 	char *header = NULL; // Buffer per l'intestazione del CSV.
 	size_t capacity = 0;// Capacità iniziale del buffer per l'intestazione del CSV.
@@ -1403,8 +1502,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 		if (updated) {
 			have_sample = 1;
 			pending = 1;
-			if (live_view.view != VIEW_NONE)
+			if (live_view.view != VIEW_NONE) {
 				live_view.pending = 1;
+			}
 		}
 		if (!alarm_pending) {
 			int event_status = read_alarm_event(events, csv_path, pending_alarm,
@@ -1426,17 +1526,18 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 		    (!connection.announced ||
 		     (connection.outage_pending && connection.connected > 0))) {
 			char status_text[1024];
-			if (!connection.announced && connection.outage_pending)
+			if (!connection.announced && connection.outage_pending) {
 				snprintf(status_text, sizeof(status_text),
 					 "🟢 Connessione Telegram riuscita. Tentativo precedente non riuscito: %s.\n\n%s",
 					 connection.failure_reason, command_help);
-			else if (!connection.announced)
+			} else if (!connection.announced) {
 				snprintf(status_text, sizeof(status_text),
 					 "🟢 Connessione Telegram riuscita.\n\n%s", command_help);
-			else
+			} else {
 				snprintf(status_text, sizeof(status_text),
 					 "⚠️ Comunicazione Telegram interrotta: %s. Comunicazione ripristinata.",
 					 connection.failure_reason);
+			}
 			int64_t status_message_id = 0;
 			unsigned int retry_seconds = 5;
 			telegram_result_t status_result = send_dashboard(
@@ -1448,8 +1549,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 				goto finish;
 			}
 			if (status_result == TELEGRAM_ACCEPTED) {
-				if (!connection.announced)
+				if (!connection.announced) {
 					fprintf(stderr, "Connessione Telegram riuscita.\n");
+				}
 				connection.announced = 1;
 				connection.outage_pending = 0;
 				next_status_send = now + 1;
@@ -1476,8 +1578,9 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path,
 				goto finish;
 			}
 			if (result == TELEGRAM_ACCEPTED) {
-				if (was_new)
+				if (was_new) {
 					fprintf(stderr, "Dashboard Telegram creata.\n");
+				}
 				pending = 0;
 				next_send = now + (live_view.view != VIEW_NONE ? 2 : 1);
 			} else if (result == TELEGRAM_MESSAGE_NOT_FOUND) {
@@ -1561,20 +1664,22 @@ finish:
 	fprintf(stderr, "Dashboard Telegram disconnessa: %s.\n", stop_reason);
 	if (connection.announced) {
 		char text[384];
-		if (connection.outage_pending)
+		if (connection.outage_pending) {
 			snprintf(text, sizeof(text),
 				 "🔌 Dashboard Telegram disconnessa: %s. Interruzione precedente: %s.",
 				 stop_reason, connection.failure_reason);
-		else
+		} else {
 			snprintf(text, sizeof(text), "🔌 Dashboard Telegram disconnessa: %s.",
 				 stop_reason);
+		}
 		int64_t status_message_id = 0;
 		unsigned int retry_seconds = 5;
 		telegram_result_t status_result = send_dashboard(
 			api_base, token, chat_id, text, &status_message_id,
 			&retry_seconds, &connection);
-		if (status_result != TELEGRAM_ACCEPTED)
+		if (status_result != TELEGRAM_ACCEPTED) {
 			fprintf(stderr, "Telegram: impossibile inviare l'avviso di disconnessione.\n");
+		}
 	}
 	return result;
 }
@@ -1583,11 +1688,12 @@ static int make_alarm_events_path(const char *csv_path, char *path, size_t size)
 {
 	size_t length = strlen(csv_path);
 	int written;
-	if (length >= 4 && strcmp(csv_path + length - 4, ".csv") == 0)
+	if (length >= 4 && strcmp(csv_path + length - 4, ".csv") == 0) {
 		written = snprintf(path, size, "%.*s.alarms.log", (int)(length - 4),
 				   csv_path);
-	else
+	} else {
 		written = snprintf(path, size, "%s.alarms.log", csv_path);
+	}
 	return written < 0 || (size_t)written >= size ? -1 : 0;
 }
 
