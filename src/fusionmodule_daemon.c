@@ -535,6 +535,7 @@ static alarm_counts_t count_alarm_levels(const active_alarm_t *alarms, size_t co
 static int update_alarms_if_due(monitor_t *monitor, const char *timestamp,
 				const struct timespec *now)
 {
+	
 	alarm_tracker_t *tracker = &monitor->alarm_tracker;
 	int is_due = 1;
 	if (tracker->polled_once) {
@@ -591,7 +592,7 @@ static int update_alarms_if_due(monitor_t *monitor, const char *timestamp,
  * @param size Dimensione disponibile in byte.
  * @return 0 se la formattazione riesce, -1 in caso di errore.
  */
-static int format_current_timestamp(char *buffer, size_t size)
+static int get_current_timestamp(char *buffer, size_t size)
 {
 	struct timespec now;
 	struct tm local;
@@ -639,17 +640,24 @@ static double seconds_between(const struct timespec *start,
  */
 static int wait_for_deadline(const struct timespec *deadline)
 {
-	int result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline, NULL);
+	
+int wait_status;
 
-	while (result == EINTR && !stopping) {
-		result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline, NULL);
+	do
+	{
+		// aspetta fino alla scadenza o fino a quando non viene interrotto
+		wait_status = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline, NULL);
+	} while (wait_status == EINTR && !stopping);
+
+	if (wait_status == EINTR && stopping)
+	{
+		return 0;
 	}
-
-	if (result != 0 && !(result == EINTR && stopping)) {
-		errno = result;
+	if (wait_status != 0)
+	{
+		errno = wait_status;
 		return -1;
 	}
-
 	return 0;
 }
 
@@ -703,7 +711,9 @@ static int read_system_counters(cpu_times_t *cpu, io_stats_t *io,
 	if (io_status != 0) {
 		return -1;
 	}
-	return clock_gettime(CLOCK_MONOTONIC, sample_time);
+
+	int clock_status = clock_gettime(CLOCK_MONOTONIC, sample_time);
+	return clock_status;
 }
 
 /**
@@ -758,7 +768,7 @@ static int take_sample(monitor_t *monitor)
 	int counters_status = read_system_counters(&current_cpu, &current_io, &current_time);
 	int timestamp_status = -1;
 	if (counters_status == 0) {
-		timestamp_status = format_current_timestamp(timestamp, sizeof(timestamp));
+		timestamp_status = get_current_timestamp(timestamp, sizeof(timestamp));
 	}
 	if (counters_status != 0 || timestamp_status != 0) {
 		return report_error(monitor->log,
@@ -767,14 +777,16 @@ static int take_sample(monitor_t *monitor)
 	}
 
 	double elapsed_seconds = seconds_between(&monitor->previous_time, &current_time);
-	if (elapsed_seconds <= 0) {
+	if (elapsed_seconds <= 0) 
+	{
 		fprintf(stderr, "Intervallo di campionamento non valido.\n");
 		return EXIT_FAILURE;
 	}
 
 	double cpu_percent = metrics_cpu_usage_percent(&monitor->previous_cpu, &current_cpu);
-	double io_mbps = metrics_io_throughput_mbps(&monitor->previous_io, &current_io,
-						    elapsed_seconds);
+	double io_mbps = metrics_io_throughput_mbps(&monitor->previous_io, &current_io, elapsed_seconds);
+
+	//controlla se NaN o infinito
 	int cpu_is_valid = isfinite(cpu_percent);
 	int io_is_valid = isfinite(io_mbps);
 	if (!cpu_is_valid || !io_is_valid) {
@@ -875,29 +887,37 @@ static int run_sampling_loop(monitor_t *monitor)
 {
 	int exit_status = EXIT_SUCCESS;
 
-	while (!stopping) {
+	while (!stopping)
+	{
 		int finish_comes_first = finish_is_before_next_sample(monitor);
-		const struct timespec *wakeup = finish_comes_first ? &monitor->finish
-								     : &monitor->deadline;
+		const struct timespec *wakeup = &monitor->deadline;
+		if (finish_comes_first)
+		{
+			wakeup = &monitor->finish;
+		}
 
 		int wait_status = wait_for_deadline(wakeup);
-		if (wait_status != 0) {
+		if (wait_status != 0)
+		{
 			perror("Attesa campione");
 			exit_status = EXIT_FAILURE;
 			break;
 		}
-		if (stopping || finish_comes_first) {
+		if (stopping || finish_comes_first)
+		{
 			break;
 		}
 
 		exit_status = take_sample(monitor);
-		if (exit_status != EXIT_SUCCESS) {
+		if (exit_status != EXIT_SUCCESS)
+		{
 			break;
 		}
 
 		int finished = 0;
 		exit_status = schedule_next_sample(monitor, &finished);
-		if (exit_status != EXIT_SUCCESS || finished) {
+		if (exit_status != EXIT_SUCCESS || finished)
+		{
 			break;
 		}
 	}
@@ -1675,7 +1695,7 @@ int main(int argc, char **argv)
 
 	// loop di lettura
 	int sampling_status = run_sampling_loop(&monitor);
-	
+
 	int stop_status = log_stop_reason(&log, sampling_status);
 	return finish_program(&resources, stop_status);
 }

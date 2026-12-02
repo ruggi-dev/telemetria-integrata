@@ -3,8 +3,8 @@ Caricamento in corso del file: /home/francesco/Documenti/GitHub/telemetria-integ
 === INFORMAZIONI GENERALI ===
 Numero totale di righe: 1,112,435
 Colonne presenti: ['timestamp', 'origine', 'metrica', 'valore', 'unita', 'errore']
-Inizio log: 2026-11-25 10:53:15
-Fine log:   2026-12-02 08:20:29.054
+Inizio log: 2026-12-01 16:50
+Fine log:   2026-12-02 08:20
 
 === STATISTICHE PER METRICA (Min, Max, Media) ===
 origine                                                          metrica  unita  Campioni  Minimo    Massimo     Media

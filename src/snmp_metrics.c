@@ -227,6 +227,7 @@ int snmp_client_read_metrics(fusion_module_metrics_t *metrics)
 		return -1;
 	}
 
+	// Crea una richiesta SNMP di tipo GET per leggere i sensori.
 	netsnmp_pdu *request = snmp_pdu_create(SNMP_MSG_GET);
 	if (request == NULL) {
 		initialize_metrics(metrics, "Memoria insufficiente per richiesta SNMP");
@@ -244,6 +245,7 @@ int snmp_client_read_metrics(fusion_module_metrics_t *metrics)
 		}
 	}
 
+	// Invia la request  SNMP e attende la risposta.
 	netsnmp_pdu *response = NULL;
 	int status = snmp_synch_response(snmp_session, request, &response);
 	int succeeded = status == STAT_SUCCESS && response != NULL &&
@@ -458,8 +460,7 @@ static int read_alarm_details(unsigned long index, active_alarm_t *alarm,
 		time_oid_status = build_cell_oid(&alarm_time_column, index, &time_cell);
 	}
 	if (time_oid_status == 0) {
-		position_oid_status = build_cell_oid(&alarm_position_column, index,
-						     &position_cell);
+		position_oid_status = build_cell_oid(&alarm_position_column, index, &position_cell);
 	}
 	if (position_oid_status != 0) {
 		set_alarm_error(error, error_size, "OID allarme troppo lungo");
@@ -471,6 +472,7 @@ static int read_alarm_details(unsigned long index, active_alarm_t *alarm,
 		set_alarm_error(error, error_size, "Memoria insufficiente per richiesta allarme");
 		return -1;
 	}
+	// Aggiunge gli OID delle celle alla richiesta SNMP come variabili nulle.
 	netsnmp_variable_list *level_var = snmp_add_null_var(request, level_cell.value,
 							     level_cell.length);
 	netsnmp_variable_list *time_var = NULL;

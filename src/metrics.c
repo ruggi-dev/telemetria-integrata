@@ -198,26 +198,51 @@ int metrics_read_io(io_stats_t *stats)
 double metrics_cpu_usage_percent(const cpu_times_t *previous,
 				  const cpu_times_t *current)
 {
-	if (current->user < previous->user || current->nice < previous->nice ||
-	    current->system < previous->system || current->idle < previous->idle ||
-	    current->irq < previous->irq || current->softirq < previous->softirq ||
-	    current->steal < previous->steal) {
+	/* Una diminuzione dei contatori invalida il campione, tranne per iowait. */
+	int counters_decreased =
+		current->user < previous->user ||
+		current->nice < previous->nice ||
+		current->system < previous->system ||
+		current->idle < previous->idle ||
+		current->irq < previous->irq ||
+		current->softirq < previous->softirq ||
+		current->steal < previous->steal;
+	if (counters_decreased)
+	{
 		errno = ERANGE;
 		return NAN;
 	}
-	double idle = (double)counter_delta(previous->idle, current->idle) +
-		(double)counter_delta(previous->iowait, current->iowait);
-	double busy = (double)counter_delta(previous->user, current->user) +
-		(double)counter_delta(previous->nice, current->nice) +
-		(double)counter_delta(previous->system, current->system) +
-		(double)counter_delta(previous->irq, current->irq) +
-		(double)counter_delta(previous->softirq, current->softirq) +
-		(double)counter_delta(previous->steal, current->steal);
-	if (idle + busy == 0) {
+
+	//counter_delta ritorna la differenza tra il contatore corrente e quello precedente, 
+	//oppure zero se il contatore corrente è minore.
+
+	/* Tempo in cui la CPU è rimasta inattiva, escluso iowait. */
+	double idle_delta = (double)counter_delta(previous->idle, current->idle);
+	/* Tempo inattivo associato all'attesa di I/O; se diminuisce, l'incremento è zero. */
+	double iowait_delta = (double)counter_delta(previous->iowait, current->iowait);
+	/* Tempo di esecuzione dei processi in modalità utente. */
+	double user_delta = (double)counter_delta(previous->user, current->user);
+	/* Tempo dei processi in modalità utente con priorità nice modificata. */
+	double nice_delta = (double)counter_delta(previous->nice, current->nice);
+	/* Tempo di esecuzione del kernel. */
+	double system_delta = (double)counter_delta(previous->system, current->system);
+	/* Tempo impiegato nella gestione degli interrupt hardware. */
+	double irq_delta = (double)counter_delta(previous->irq, current->irq);
+	/* Tempo impiegato nella gestione degli interrupt software. */
+	double softirq_delta = (double)counter_delta(previous->softirq, current->softirq);
+	/* Tempo sottratto alla macchina virtuale dall'hypervisor. */
+	double steal_delta = (double)counter_delta(previous->steal, current->steal);
+
+	double idle_time = idle_delta + iowait_delta;
+	double busy_time = user_delta + nice_delta + system_delta +
+		irq_delta + softirq_delta + steal_delta;
+	double total_time = idle_time + busy_time;
+	if (total_time == 0)
+	{
 		errno = ERANGE;
 		return NAN;
 	}
-	return 100.0 * busy / (idle + busy);
+	return 100.0 * busy_time / total_time;
 }
 
 double metrics_io_throughput_mbps(const io_stats_t *previous,
