@@ -634,15 +634,15 @@ int snmp_client_read_alarms(active_alarm_t *alarms, size_t capacity,
 	return row_status == ALARM_TABLE_END ? 0 : -1;
 }
 
-/* ------------------------------------------------------------------ */
-/* Sessione                                                            */
-/* ------------------------------------------------------------------ */
 
-/** Traduce gli OID dei sensori e delle colonne allarmi usando i MIB caricati. */
+/** Traduce gli OID dei sensori e degli allarmi usando i MIB caricati*/
 static int parse_all_oids(void)
 {
-	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
+	// per ogni sensore
+	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) 
+	{
 		sensors[i].length = MAX_OID_LEN;
+		// parsing dell'OID del sensore usando la libreria Net-SNMP
 		oid *parse_result = snmp_parse_oid(sensors[i].name, sensors[i].value,
 						   &sensors[i].length);
 		if (parse_result == NULL) {
@@ -651,6 +651,8 @@ static int parse_all_oids(void)
 		}
 	}
 
+	// allarmi
+	// parsing dell'OID della colonna del testo degli allarmi
 	int text_path_status = parse_oid_path(ALARM_TEXT_OID, &alarm_text_column);
 	int level_path_status = -1;
 	int time_path_status = -1;
@@ -810,7 +812,8 @@ int snmp_client_init(const char *host,
 {
 	if (host == NULL || snmp_user == NULL || snmp_sec_level == NULL ||
 	    mib_dir == NULL || host[0] == '\0' || snmp_user[0] == '\0' ||
-	    snmp_sec_level[0] == '\0' || mib_dir[0] == '\0') {
+	    snmp_sec_level[0] == '\0' || mib_dir[0] == '\0') 
+		{
 		errno = EINVAL;
 		return -1;
 	}
@@ -821,6 +824,9 @@ int snmp_client_init(const char *host,
 		return -1;
 	}
 	
+	// imposta l'opzione per non salvare lo stato persistente di Net-SNMP. In questo modo Net-snmp non 
+	// legge e non salva le sue impostazioni e il suo stato su file, ma solo in memoria 
+	// durante l'esecuzione del programma
 	int persist_status = netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
 						    NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
 	if (persist_status != SNMPERR_SUCCESS) {
@@ -828,6 +834,7 @@ int snmp_client_init(const char *host,
 		return -1;
 	}
 
+	// inizializza la libreria SNMP e legge tutte le MIB disponibili
 	init_snmp(SNMP_APP_NAME);
 	int oid_status = parse_all_oids();
 	if (oid_status != 0) {
@@ -840,8 +847,8 @@ int snmp_client_init(const char *host,
 	snmp_sess_init(&session);
 	session.peername = (char *)host;
 	session.version = SNMP_VERSION_3;
-	session.timeout = 1000000L;
-	session.retries = 0;
+	session.timeout = SNMP_TIMEOUT_MICROSECONDS;
+	session.retries = SNMP_SESSION_RETRIES;
 
 	/* Username (obbligatorio per SNMPv3) */
 	session.securityName = (char *)snmp_user;
@@ -887,6 +894,7 @@ int snmp_client_init(const char *host,
 	/* Configurazione autenticazione (se richiesta) */
 	if (sec_level_int == SNMP_SEC_LEVEL_AUTHNOPRIV || sec_level_int == SNMP_SEC_LEVEL_AUTHPRIV) {
 		size_t auth_oid_len = 0;
+		// parsing dell'OID del protocollo di autenticazione usando la libreria Net-SNMP
 		oid *auth_proto_oid = get_auth_proto_oid(snmp_auth_proto, &auth_oid_len);
 		if (auth_proto_oid == NULL) {
 			snmp_shutdown(SNMP_APP_NAME);
@@ -897,10 +905,16 @@ int snmp_client_init(const char *host,
 		session.securityAuthProtoLen = auth_oid_len;
 		session.securityAuthKeyLen = USM_AUTH_KU_LEN;
 		
-		if (generate_Ku(session.securityAuthProto, session.securityAuthProtoLen,
-				(u_char *)snmp_auth_pass, strlen(snmp_auth_pass),
-				session.securityAuthKey, &session.securityAuthKeyLen) !=
-		    SNMPERR_SUCCESS) {
+		size_t auth_pass_len = strlen(snmp_auth_pass);
+
+		// generazione della chiave di autenticazione usando la password fornita
+		int auth_key_status = generate_Ku(session.securityAuthProto,
+						  session.securityAuthProtoLen,
+						  (u_char *)snmp_auth_pass, auth_pass_len,
+						  session.securityAuthKey,
+						  &session.securityAuthKeyLen);
+		if (auth_key_status != SNMPERR_SUCCESS)
+		{
 			fprintf(stderr, "Errore generazione chiave di autenticazione.\n");
 			snmp_shutdown(SNMP_APP_NAME);
 			return -1;
@@ -910,6 +924,7 @@ int snmp_client_init(const char *host,
 	/* Configurazione encryption (se richiesta) */
 	if (sec_level_int == SNMP_SEC_LEVEL_AUTHPRIV) {
 		size_t priv_oid_len = 0;
+		// seleziona l'OID Net-SNMP del protocollo di cifratura.
 		oid *priv_proto_oid = get_priv_proto_oid(snmp_priv_proto, &priv_oid_len);
 		if (priv_proto_oid == NULL) {
 			snmp_shutdown(SNMP_APP_NAME);
@@ -920,10 +935,15 @@ int snmp_client_init(const char *host,
 		session.securityPrivProtoLen = priv_oid_len;
 		session.securityPrivKeyLen = USM_PRIV_KU_LEN;
 		
-		if (generate_Ku(session.securityAuthProto, session.securityAuthProtoLen,
-				(u_char *)snmp_priv_pass, strlen(snmp_priv_pass),
-				session.securityPrivKey, &session.securityPrivKeyLen) !=
-		    SNMPERR_SUCCESS) {
+		// generazione della chiave di cifratura usando la password fornita
+		size_t priv_pass_len = strlen(snmp_priv_pass);
+		int priv_key_status = generate_Ku(session.securityAuthProto,
+						  session.securityAuthProtoLen,
+						  (u_char *)snmp_priv_pass, priv_pass_len,
+						  session.securityPrivKey,
+						  &session.securityPrivKeyLen);
+		if (priv_key_status != SNMPERR_SUCCESS)
+		{
 			fprintf(stderr, "Errore generazione chiave di encryption.\n");
 			snmp_shutdown(SNMP_APP_NAME);
 			return -1;

@@ -418,7 +418,7 @@ static int run_startup_for_test(daemon_log_t *log, const char *csv_path,
 {
 	daemon_resources_t resources = {.log = log};
 	program_options_t options = {
-		.host = "localhost",
+		.ecc_host = "localhost",
 		.snmp_user = "testuser",
 		.snmp_sec_level = "noAuthNoPriv",
 		.snmp_auth_proto = NULL,
@@ -431,7 +431,7 @@ static int run_startup_for_test(daemon_log_t *log, const char *csv_path,
 	if (status == EXIT_SUCCESS)
 		status = write_csv_header(resources.csv);
 	if (status == EXIT_SUCCESS)
-		status = log_startup(log, options.host, csv_path);
+		status = log_startup(log, options.ecc_host, csv_path);
 	if (status == EXIT_SUCCESS)
 		status = start_snmp_session(&resources, &options);
 	return release_resources(&resources, status);

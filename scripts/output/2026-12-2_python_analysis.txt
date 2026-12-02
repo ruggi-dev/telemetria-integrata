@@ -1,0 +1,30 @@
+Caricamento in corso del file: /home/francesco/Documenti/GitHub/telemetria-integrata/output/fusionmodule-daemon_2026-12-01_16-53-28_baTT5P.csv...
+
+=== INFORMAZIONI GENERALI ===
+Numero totale di righe: 1,112,435
+Colonne presenti: ['timestamp', 'origine', 'metrica', 'valore', 'unita', 'errore']
+Inizio log: 2026-11-25 10:53:15
+Fine log:   2026-12-02 08:20:29.054
+
+=== STATISTICHE PER METRICA (Min, Max, Media) ===
+origine                                                          metrica  unita  Campioni  Minimo    Massimo     Media
+   snmp HUAWEI-ECC-MIB::hwNetCol5000A010AverageColdAisleTemperature.4121      C     55620    18.0  24.700000 21.510892
+   snmp HUAWEI-ECC-MIB::hwNetCol5000A010AverageColdAisleTemperature.4122      C     55620    20.6  25.900000 22.722967
+   snmp HUAWEI-ECC-MIB::hwNetCol5000A010AverageReturnAirTemperature.4121      C     55620    25.4  33.200000 28.957729
+   snmp HUAWEI-ECC-MIB::hwNetCol5000A010AverageReturnAirTemperature.4122      C     55620    26.7  33.900000 28.867492
+   snmp HUAWEI-ECC-MIB::hwNetCol5000A010AverageSupplyAirTemperature.4121      C     55620    16.5  27.800000 22.320678
+   snmp HUAWEI-ECC-MIB::hwNetCol5000A010AverageSupplyAirTemperature.4122      C     55620    12.7  31.500000 22.369691
+   snmp               HUAWEI-ECC-MIB::hwNetCol5000A010PsuInputPower.4121      W     55620    30.0  31.000000 30.001187
+   snmp               HUAWEI-ECC-MIB::hwNetCol5000A010PsuInputPower.4122      W     55620    34.0 267.000000 87.973930
+   snmp                   HUAWEI-ECC-MIB::hwPowerModuleDcOutputPower.111 raw/10     55620    45.9  47.700000 46.832474
+   snmp                         HUAWEI-ECC-MIB::hwTempHumTempSensor.4123      C     55620    32.4  40.600000 37.161455
+   snmp                         HUAWEI-ECC-MIB::hwTempHumTempSensor.4124      C     55620    17.4  27.600000 22.893601
+   snmp                        HUAWEI-ECC-MIB::hwUPS2000GALoadRatio.4118      %     55620    10.7  12.200000 11.354218
+   snmp                        HUAWEI-ECC-MIB::hwUPS2000GALoadRatio.4119      %     55620    10.7  12.400000 11.365322
+   snmp                HUAWEI-ECC-MIB::hwUPS2000GAOutputActivePower.4118     kW     55620     0.9   1.100000  1.007625
+   snmp                HUAWEI-ECC-MIB::hwUPS2000GAOutputActivePower.4119     kW     55620     0.9   1.100000  1.008463
+ system                                                  alarms_critical  count     55620     0.0   0.000000  0.000000
+ system                                                     alarms_major  count     55620     2.0   3.000000  2.028767
+ system                                                     alarms_minor  count     55620     1.0   1.000000  1.000000
+ system                                                        cpu_usage      %     55620     0.0  40.601504  0.838902
+ system                                                    io_throughput   MB/s     55620     0.0 138.473487  0.027254

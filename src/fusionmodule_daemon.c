@@ -65,7 +65,7 @@ typedef struct {
 } daemon_resources_t;
 
 typedef struct {
-	const char *host;
+	const char *ecc_host;
 	const char *snmp_user;
 	const char *snmp_sec_level;
 	const char *snmp_auth_proto;
@@ -79,7 +79,8 @@ typedef struct {
 	int enable_telegram_monitor;
 } program_options_t;
 
-typedef enum {
+typedef enum
+{
 	OPTIONS_OK,
 	OPTIONS_HELP_SHOWN,
 	OPTIONS_INVALID
@@ -715,6 +716,7 @@ static int schedule_first_sample(monitor_t *monitor)
 	monitor->deadline = monitor->previous_time;
 	monitor->finish = monitor->previous_time;
 
+	// controlla eventuale overflow
 	int deadline_overflow = __builtin_add_overflow(
 		monitor->deadline.tv_sec, monitor->interval, &monitor->deadline.tv_sec);
 
@@ -846,6 +848,7 @@ static int schedule_next_sample(monitor_t *monitor, int *finished)
  */
 static int prepare_monitor(monitor_t *monitor)
 {
+	// legge CPU e memorizza il timestamp corrente
 	int initial_status = read_system_counters(&monitor->previous_cpu,
 						  &monitor->previous_io,
 						  &monitor->previous_time);
@@ -855,6 +858,7 @@ static int prepare_monitor(monitor_t *monitor)
 				    "ERRORE: lettura metriche iniziali");
 	}
 
+	// prepara le scadenze che verranno usate nel ciclo di campionamento
 	int first_sample_status = schedule_first_sample(monitor);
 	if (first_sample_status != EXIT_SUCCESS) {
 		return EXIT_FAILURE;
@@ -1041,10 +1045,10 @@ static int write_csv_header(FILE *csv)
  * Registra nel log l'avvio del demone con host SNMP e percorso del CSV.
  * @return EXIT_SUCCESS, oppure EXIT_FAILURE se la scrittura nel log fallisce.
  */
-static int log_startup(daemon_log_t *log, const char *host, const char *csv_path)
+static int log_startup(daemon_log_t *log, const char *ecc_host, const char *csv_path)
 {
 	int log_status = daemon_log_write(log, "Avvio; host SNMP: %s; CSV: %s",
-					  host, csv_path);
+					  ecc_host, csv_path);
 	if (log_status != 0) {
 		return EXIT_FAILURE;
 	}
@@ -1058,16 +1062,21 @@ static int log_startup(daemon_log_t *log, const char *host, const char *csv_path
 static int start_snmp_session(daemon_resources_t *resources,
 			      const program_options_t *options)
 {
-	/* Validate SNMP v3 protocols BEFORE attempting to initialize. */
-	if (strcmp(options->snmp_sec_level, "noAuthNoPriv") != 0) {
+	// se il livello di sicurezza non è noAuthNoPriv (quindi richiede autenticazione)
+	if (strcmp(options->snmp_sec_level, "noAuthNoPriv") != 0) 
+	{
+		// valida il protocollo di autenticazione
 		int auth_valid = validate_snmp_auth_protocol(options->snmp_auth_proto);
-		if (auth_valid != 0) {
+		if (auth_valid != 0)
+		{
 			return report_error(resources->log, NULL,
 					    "ERRORE: protocollo di autenticazione SNMP v3 non valido");
 		}
 	}
 
-	if (strcmp(options->snmp_sec_level, "authPriv") == 0) {
+	// se il livello di sicurezza è authPriv (quindi richiede crittografia)
+	if (strcmp(options->snmp_sec_level, "authPriv") == 0) 
+	{
 		int priv_valid = validate_snmp_priv_protocol(options->snmp_priv_proto);
 		if (priv_valid != 0) {
 			return report_error(resources->log, NULL,
@@ -1075,7 +1084,7 @@ static int start_snmp_session(daemon_resources_t *resources,
 		}
 	}
 
-	int snmp_status = snmp_client_init(options->host,
+	int snmp_status = snmp_client_init(options->ecc_host,
 					   options->snmp_user,
 					   options->snmp_sec_level,
 					   options->snmp_auth_proto,
@@ -1212,92 +1221,126 @@ static int get_daemon_directory(char *daemon_dir, size_t size)
 	return 0;
 }
 
+static void run_telegram_monitor(const char *csv_path, int control_fd,
+				 const sigset_t *previous_mask)
+{
+	struct sigaction ignore_interrupt = {0};
+	ignore_interrupt.sa_handler = SIG_IGN;
+	sigemptyset(&ignore_interrupt.sa_mask);
+
+	int signal_status = sigaction(SIGINT, &ignore_interrupt, NULL);
+	if (signal_status == 0)
+	{
+		signal_status = sigprocmask(SIG_SETMASK, previous_mask, NULL);
+	}
+	if (signal_status != 0)
+	{
+		perror("Configurazione segnali monitor Telegram");
+		_exit(EXIT_FAILURE);
+	}
+
+	char daemon_dir[PATH_SIZE];
+	int dir_status = get_daemon_directory(daemon_dir, sizeof(daemon_dir));
+	if (dir_status != 0)
+	{
+		perror("get_daemon_directory");
+		_exit(EXIT_FAILURE);
+	}
+
+	char dashboard_path[PATH_SIZE];
+	int path_length = snprintf(dashboard_path, sizeof(dashboard_path),
+				   "%s/telegram-dashboard", daemon_dir);
+	if (path_length < 0 || (size_t)path_length >= sizeof(dashboard_path))
+	{
+		fprintf(stderr, "Errore: path telegram-dashboard troppo lungo\n");
+		_exit(EXIT_FAILURE);
+	}
+
+	char control_fd_text[32];
+	snprintf(control_fd_text, sizeof(control_fd_text), "%d", control_fd);
+	execl(dashboard_path, "telegram-dashboard", csv_path,
+	      TELEGRAM_CONTROL_OPTION, control_fd_text, NULL);
+
+	execlp("telegram-dashboard", "telegram-dashboard", csv_path,
+	       TELEGRAM_CONTROL_OPTION, control_fd_text, NULL);
+
+	perror("exec telegram-dashboard");
+	_exit(EXIT_FAILURE);
+}
+
 /**
- * Lancia il monitor Telegram come processo figlio (non-bloccante).
- * Se il lancio fallisce, il daemon continua normalmente.
- * Cercherà telegram-dashboard nella stessa directory del daemon.
- * @param resources Struttura per tracciare il PID del processo figlio.
+ * Lancia il monitor Telegram come processo figlio non bloccante.
+ * Cerca l'eseguibile nella directory del daemon e poi nel PATH.
+ * @param resources Struttura per tracciare il PID e il canale del figlio.
  * @param csv_path Percorso del file CSV da passare al monitor.
  * @param log Log daemon per registrare l'avvio.
- * @return EXIT_SUCCESS se il fork è riuscito (anche se exec fallisce nel figlio),
- *         EXIT_FAILURE se il fork stesso fallisce.
+ * @return EXIT_SUCCESS se il figlio è stato creato e l'avvio registrato;
+ *         eventuali errori di exec nel figlio non sono rilevati qui.
  */
 static int launch_telegram_monitor(daemon_resources_t *resources,
 				   const char *csv_path, daemon_log_t *log)
 {
-	int control[2];
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, control) != 0) {
+	int control_sockets[2];
+	int socket_status = socketpair(AF_UNIX, SOCK_STREAM, 0, control_sockets);
+	if (socket_status != 0)
+	{
 		perror("Canale monitor Telegram");
 		return EXIT_FAILURE;
 	}
 
-	sigset_t blocked, previous_mask;
-	sigemptyset(&blocked);
-	sigaddset(&blocked, SIGINT);
-	if (sigprocmask(SIG_BLOCK, &blocked, &previous_mask) != 0) {
+	/* Il figlio eredita SIGINT bloccato e può impostarlo come ignorato. */
+	sigset_t blocked_signals;
+	sigset_t previous_mask;
+	sigemptyset(&blocked_signals); // Inizializza il set dei segnali bloccati come vuoto
+	sigaddset(&blocked_signals, SIGINT); // Aggiunge SIGINT al set dei segnali bloccati
+	/*	sigprocmask con SIG_BLOCK aggiunge i segnali di blocked_signals al set dei segnali
+		bloccati del processo corrente */
+	int mask_status = sigprocmask(SIG_BLOCK, &blocked_signals, &previous_mask);
+	if (mask_status != 0)
+	{
 		perror("Blocco SIGINT");
-		close(control[0]);
-		close(control[1]);
+		close(control_sockets[0]);
+		close(control_sockets[1]);
 		return EXIT_FAILURE;
 	}
 
-	pid_t pid = fork();
-	if (pid == -1) {
+	pid_t monitor_pid = fork();
+	if (monitor_pid == -1)
+	{
 		perror("fork() per telegram monitor");
 		daemon_log_write(log, "Errore avvio monitor Telegram: fork fallito");
-		close(control[0]);
-		close(control[1]);
-		if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0) {
+		close(control_sockets[0]);
+		close(control_sockets[1]);
+		// Ripristina la maschera dei segnali del processo padre prima di uscire.
+		mask_status = sigprocmask(SIG_SETMASK, &previous_mask, NULL);
+		if (mask_status != 0)
+		{
 			perror("Ripristino maschera segnali");
 		}
 		return EXIT_FAILURE;
 	}
 
-	if (pid == 0) {
-		close(control[0]);
-		struct sigaction ignore_interrupt = {0};
-		ignore_interrupt.sa_handler = SIG_IGN;
-		sigemptyset(&ignore_interrupt.sa_mask);
-		if (sigaction(SIGINT, &ignore_interrupt, NULL) != 0 ||
-		    sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0) {
-			perror("Configurazione segnali monitor Telegram");
-			_exit(EXIT_FAILURE);
-		}
-		char daemon_dir[PATH_SIZE];
-		int dir_status = get_daemon_directory(daemon_dir, sizeof(daemon_dir));
-		if (dir_status != 0) {
-			perror("get_daemon_directory");
-			_exit(EXIT_FAILURE);
-		}
-
-		char telegram_dashboard_path[PATH_SIZE];
-		int path_len = snprintf(telegram_dashboard_path, sizeof(telegram_dashboard_path),
-				       "%s/telegram-dashboard", daemon_dir);
-		if (path_len < 0 || (size_t)path_len >= sizeof(telegram_dashboard_path)) {
-			fprintf(stderr, "Errore: path telegram-dashboard troppo lungo\n");
-			_exit(EXIT_FAILURE);
-		}
-
-		char control_fd[32];
-		snprintf(control_fd, sizeof(control_fd), "%d", control[1]);
-		execl(telegram_dashboard_path, "telegram-dashboard", csv_path,
-		      TELEGRAM_CONTROL_OPTION, control_fd, NULL);
-
-		execlp("telegram-dashboard", "telegram-dashboard", csv_path,
-		       TELEGRAM_CONTROL_OPTION, control_fd, NULL);
-
-		perror("exec telegram-dashboard");
-		_exit(EXIT_FAILURE);
+	// processo figlio telegram
+	if (monitor_pid == 0)
+	{
+		close(control_sockets[0]);// chiudi il lato del padre del socketpair nel figlio
+		run_telegram_monitor(csv_path, control_sockets[1], &previous_mask);
 	}
 
-	close(control[1]);
-	resources->telegram_monitor_pid = pid;
-	resources->telegram_control_fd = control[0];
-	if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0) {
+	close(control_sockets[1]); // chiudi il lato del figlio del socketpair nel padre
+	resources->telegram_monitor_pid = monitor_pid;
+	resources->telegram_control_fd = control_sockets[0];
+	// ripristina la maschera dei segnali del processo padre dopo aver creato il figlio
+	mask_status = sigprocmask(SIG_SETMASK, &previous_mask, NULL);
+	if (mask_status != 0)
+	{
 		perror("Ripristino maschera segnali");
 		return EXIT_FAILURE;
 	}
-	if (daemon_log_write(log, "Monitor Telegram avviato (PID: %d)", pid) != 0) {
+	int log_status = daemon_log_write(log, "Monitor Telegram avviato (PID: %d)",
+					  monitor_pid);
+	if (log_status != 0)
+	{
 		fprintf(stderr, "Errore scrittura log monitor Telegram.\n");
 		return EXIT_FAILURE;
 	}
@@ -1384,12 +1427,11 @@ static int finish_program(daemon_resources_t *resources, int exit_status)
 {
 	int released_status = release_resources(resources, exit_status);
 	int closed_status = close_log_file(resources->log, released_status);
-	return stop_telegram_monitor(resources, closed_status);
+	int telegram_closed_status = stop_telegram_monitor(resources, closed_status);
+	return telegram_closed_status;
 }
 
-/* ------------------------------------------------------------------ */
-/* Riga di comando                                                     */
-/* ------------------------------------------------------------------ */
+// Funzione per analizzare le opzioni della riga di comando, ritorna un valore di tipo options_result_t
 static options_result_t parse_options(int argc, char **argv, program_options_t *options)
 {
 	const char *option_string = "H:M:o:c:i:d:th";
@@ -1398,7 +1440,7 @@ static options_result_t parse_options(int argc, char **argv, program_options_t *
 	while (option != -1) {
 		switch (option) {
 		case 'H':
-			options->host = optarg;
+			options->ecc_host = optarg;
 			break;
 		case 'M':
 			options->mib_dir = optarg;
@@ -1448,7 +1490,7 @@ static options_result_t parse_options(int argc, char **argv, program_options_t *
  */
 static int check_required_options(const program_options_t *options)
 {
-	if (options->host == NULL || options->host[0] == '\0') {
+	if (options->ecc_host == NULL || options->ecc_host[0] == '\0') {
 		fprintf(stderr, "Imposta l'host con -H o nella variabile ECC_HOST.\n");
 		return -1;
 	}
@@ -1514,7 +1556,7 @@ static int resolve_mib_dir(program_options_t *options, char *mib_path, size_t si
 int main(int argc, char **argv)
 {
 	program_options_t options = {
-		.host = getenv("ECC_HOST"),
+		.ecc_host = getenv("ECC_HOST"),
 		.snmp_user = getenv("ECC800_SNMP_USER"),
 		.snmp_sec_level = getenv("ECC800_SNMP_SEC_LEVEL"),
 		.snmp_auth_proto = getenv("ECC800_SNMP_AUTH_PROTO"),
@@ -1581,7 +1623,7 @@ int main(int argc, char **argv)
 		return finish_program(&resources, EXIT_FAILURE);
 	}
 
-	int startup_status = log_startup(&log, options.host, csv_path);
+	int startup_status = log_startup(&log, options.ecc_host, csv_path);
 	if (startup_status != EXIT_SUCCESS)
 	{
 		return finish_program(&resources, EXIT_FAILURE);
@@ -1631,7 +1673,9 @@ int main(int argc, char **argv)
 		return finish_program(&resources, EXIT_FAILURE);
 	}
 
+	// loop di lettura
 	int sampling_status = run_sampling_loop(&monitor);
+	
 	int stop_status = log_stop_reason(&log, sampling_status);
 	return finish_program(&resources, stop_status);
 }

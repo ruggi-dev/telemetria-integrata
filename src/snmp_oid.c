@@ -8,8 +8,9 @@
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
 
-static int mib_initialized;
+static int mib_initialized; // static flag per indicare se le MIB sono state inizializzate
 
+// Inizializza le MIB SNMP dal percorso specificato. Restituisce 0 se successo, altrimenti -1
 int snmp_oid_init(const char *mib_dir)
 {
     if (mib_dir == NULL || mib_dir[0] == '\0') {
@@ -28,27 +29,32 @@ int snmp_oid_init(const char *mib_dir)
         return -1;
     }
 
-    int env_status = setenv("MIBS", "ALL", 1);
+    // imposta variabile d'ambiente MIBS su "ALL" per caricare tutte le MIB disponibili
+    int env_status = setenv("MIBS", "ALL", 1);// 1 sovrascrive, la variabile esiste solo nel codice corrente
     if (env_status != 0) {
         return -1;
     }
 
+    // inizializza le MIB di Net-SNMP
     netsnmp_init_mib();
-    int mibdir_count = add_mibdir(mib_dir);
+    // aggiunge il percorso delle MIB e restituisce il numero di directory MIB aggiunte
+    int mibdir_count = add_mibdir(mib_dir); 
     if (mibdir_count < 0) {
         errno = EIO;
         return -1;
     }
-    struct tree *mib_tree = read_all_mibs();
+    // legge tutte le MIB aggiunte e costruisce l'albero delle MIB
+    struct tree *mib_tree = read_all_mibs(); 
     if (mib_tree == NULL) {
         errno = ENOENT;
         return -1;
     }
 
+    // imposta il formato degli OID a livello di libreria Net-SNMP
     int format_status = netsnmp_ds_set_int(
-        NETSNMP_DS_LIBRARY_ID,
-        NETSNMP_DS_LIB_OID_OUTPUT_FORMAT,
-        NETSNMP_OID_OUTPUT_MODULE
+        NETSNMP_DS_LIBRARY_ID, // indica che stiamo impostando un'opzione a livello di libreria Net-SNMP
+        NETSNMP_DS_LIB_OID_OUTPUT_FORMAT, // indica che stiamo impostando il formato di output degli OID
+        NETSNMP_OID_OUTPUT_MODULE // indica che vogliamo il formato di output degli OID come modulo (nome simbolico)
     );
     if (format_status != SNMPERR_SUCCESS) {
         errno = EIO;

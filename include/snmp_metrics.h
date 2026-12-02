@@ -5,6 +5,9 @@
 
 #include "fusion_sensors.h"
 
+#define SNMP_TIMEOUT_MICROSECONDS 1000000L
+#define SNMP_SESSION_RETRIES 0
+
 #define SNMP_METRIC_ERROR_SIZE 256
 #define SNMP_MAX_ACTIVE_ALARMS 128
 #define SNMP_ALARM_TEXT_SIZE 256
@@ -29,7 +32,7 @@ typedef struct {
 	snmp_metric_t sensors[FUSION_SENSOR_COUNT];
 } fusion_module_metrics_t;
 
-int snmp_client_init(const char *host,
+int snmp_client_init(const char *ecc_host,
 		     const char *snmp_user,
 		     const char *snmp_sec_level,
 		     const char *snmp_auth_proto,
