@@ -16,6 +16,12 @@
 	} \
 } while (0)
 
+static const char *const sensor_units[] = {
+#define SENSOR_UNIT(name, unit, divisor, type) unit,
+	FUSION_SENSORS(SENSOR_UNIT)
+#undef SENSOR_UNIT
+};
+
 static void write_sample(FILE *file, const char *timestamp, int unavailable)
 {
 	CHECK(fprintf(file, "\"%s\",\"alarm\",\"NUOVO\",\"#46136 | Critical | Test alarm | ora ECC800: 2026-01-01 01:02:03\",\"\",\"\"\n",
@@ -25,10 +31,10 @@ static void write_sample(FILE *file, const char *timestamp, int unavailable)
 	CHECK(fprintf(file, "\"%s\",\"system\",\"io_throughput\",\"0.125000\",\"MB/s\",\"\"\n",
 		      timestamp) > 0);
 	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
-		const char *value = unavailable && i == 1 ? "" : "12.300000";
+		const char *unit = sensor_units[i];
+		int is_state = strcmp(unit, "state") == 0;
+		const char *value = unavailable && i == 1 ? "" : is_state ? "2" : "12.300000";
 		const char *error = unavailable && i == 1 ? "Timeout SNMP" : "";
-		const char *unit = i < 6 || (i >= 8 && i < 10) ? "C" :
-			i == 14 ? "raw/10" : "W";
 		CHECK(fprintf(file, "\"%s\",\"snmp\",\"%s\",\"%s\",\"%s\",\"%s\"\n",
 			      timestamp, sensor_oids[i], value, unit, error) > 0);
 	}
@@ -135,15 +141,22 @@ static void test_dashboard_format(void)
 	CHECK(strstr(text, "Campione: 2026-01-02 03:04:05.123") != NULL);
 	CHECK(strstr(text, "CPU: 30.50 %") != NULL);
 	CHECK(strstr(text, "I/O dischi: 0.12 MB/s") != NULL);
-	CHECK(strstr(text, "Mandata aria 4121: 12.30 °C") != NULL);
-	CHECK(strstr(text, "Mandata aria 4122: non disponibile") != NULL);
-	CHECK(strstr(text, "Potenza uscita DC 111: 12.30 raw/10") != NULL);
+	CHECK(strstr(text, "Temperatura media aria di mandata (4121): 12.30 °C") != NULL);
+	CHECK(strstr(text, "Temperatura media aria di mandata (4122): non disponibile") != NULL);
+	CHECK(strstr(text, "Temperatura media corridoio freddo (4121): 12.30 °C") != NULL);
+	CHECK(strstr(text, "Carico relativo UPS (4118): 12.30 %") != NULL);
+	CHECK(strstr(text, "Contatto fumo: chiuso") != NULL);
+	CHECK(strstr(text, "Relè allarme DO1: NO") != NULL);
+	CHECK(strstr(text, "Modo alimentazione UPS (4118): bypass") != NULL);
+	CHECK(strstr(text, "Stato batterie UPS (4119): né carica né scarica") != NULL);
+	CHECK(strstr(text, "Tensione batterie (4118): 12.30 V") != NULL);
+	CHECK(strstr(text, "Potenza in uscita modulo DC (111): 12.30 raw/10") != NULL);
 	CHECK(strstr(text, "ALLARMI ATTIVI\n🔴 Critical: 1\n🟠 Major: 2\n🟡 Minor: 3") != NULL);
 	char *temperatures = strstr(text, "🌡 TEMPERATURE\n");
-	char *environment = strstr(text, "Sensore ambiente 4124:");
+	char *environment = strstr(text, "Temperatura sensore ambiente (4124):");
 	char *power = strstr(text, "⚡ ALIMENTAZIONE\n");
-	char *psu = strstr(text, "Potenza PSU 4121:");
-	char *ups = strstr(text, "Potenza UPS 4118:");
+	char *psu = strstr(text, "Potenza in ingresso PSU (4121):");
+	char *ups = strstr(text, "Potenza attiva in uscita UPS (4118):");
 	CHECK(temperatures != NULL && environment != NULL && power != NULL);
 	CHECK(psu != NULL && ups != NULL);
 	CHECK(temperatures < environment && environment < power);
@@ -155,17 +168,21 @@ static void test_dashboard_format(void)
 	CHECK(strstr(text, "🔴 Critical: non disponibile") != NULL);
 	CHECK(format_live_view(text, sizeof(text), VIEW_TEMPERATURE, &sample, 1) == 0);
 	CHECK(strstr(text, "Campione: 2026-01-02 03:04:05.123") != NULL);
-	CHECK(strstr(text, "Mandata aria 4122: non disponibile") != NULL);
-	CHECK(strstr(text, "Sensore ambiente 4124:") != NULL);
-	CHECK(strstr(text, "Potenza PSU") == NULL);
+	CHECK(strstr(text, "Temperatura media aria di mandata (4122): non disponibile") != NULL);
+	CHECK(strstr(text, "Temperatura sensore ambiente (4124):") != NULL);
+	CHECK(strstr(text, "Potenza in ingresso PSU") == NULL);
 	CHECK(format_live_view(text, sizeof(text), VIEW_POWER, &sample, 1) == 0);
-	CHECK(strstr(text, "Potenza PSU 4121:") != NULL);
-	CHECK(strstr(text, "Potenza UPS 4118:") != NULL);
-	CHECK(strstr(text, "Mandata aria") == NULL);
+	CHECK(strstr(text, "Potenza in ingresso PSU (4121):") != NULL);
+	CHECK(strstr(text, "Potenza attiva in uscita UPS (4118):") != NULL);
+	CHECK(strstr(text, "Temperatura media aria di mandata") == NULL);
+	CHECK(format_live_view(text, sizeof(text), VIEW_SECURITY, &sample, 1) == 0);
+	CHECK(strstr(text, "Contatto perdite d'acqua: chiuso") != NULL);
+	CHECK(strstr(text, "Comunicazione UPS (4118): anomala") != NULL);
+	CHECK(strstr(text, "Temperatura media aria di mandata") == NULL);
 	CHECK(format_live_view(text, sizeof(text), VIEW_SYSTEM, &sample, 1) == 0);
 	CHECK(strstr(text, "CPU: 30.50 %") != NULL);
 	CHECK(strstr(text, "I/O dischi: 0.12 MB/s") != NULL);
-	CHECK(strstr(text, "Mandata aria") == NULL);
+	CHECK(strstr(text, "Temperatura media aria di mandata") == NULL);
 	CHECK(format_live_view(text, sizeof(text), VIEW_TEMPERATURE, &sample, 0) == 0);
 	CHECK(strstr(text, "Campione non ancora disponibile") != NULL);
 	char short_text[16];
@@ -361,6 +378,7 @@ static void test_live_commands(void)
 		serve_test_request(listener, 0, "Comando non riconosciuto.");
 		serve_test_request(listener, 0, "Campione: latest\n\n🌡 TEMPERATURE");
 		serve_test_request(listener, 0, "Campione non ancora disponibile");
+		serve_test_request(listener, 0, "ALLARMI ATTIVI");
 		close(listener);
 		_exit(0);
 	}
@@ -395,6 +413,13 @@ static void test_live_commands(void)
 				       "unused", &offset, &retry_seconds, &connection,
 				       &sample, 0, &live_view, &delivery, 20) == 0);
 	CHECK(offset == 9 && live_view.view == VIEW_SYSTEM && live_view.message_id == 42);
+	const char *dashboard_request =
+		"{\"ok\":true,\"result\":[{\"update_id\":9,\"message\":"
+		"{\"chat\":{\"id\":123},\"text\":\"/dashboard\"}}]}";
+	CHECK(process_telegram_updates(dashboard_request, 200, base, "TEST", "123", 123,
+				       "unused", &offset, &retry_seconds, &connection,
+				       &sample, 1, &live_view, &delivery, 30) == 0);
+	CHECK(offset == 10 && live_view.view == VIEW_DASHBOARD && live_view.message_id == 42);
 	curl_global_cleanup();
 	CHECK(close(listener) == 0);
 	int status;
@@ -403,7 +428,10 @@ static void test_live_commands(void)
 	CHECK(fclose(file) == 0);
 }
 
-static void serve_test_request(int listener, int editing, const char *expected_text)
+static double last_test_request_time;
+
+static int serve_test_request_either(int listener, int editing, const char *expected_text,
+				     const char *alternative_text)
 {
 	char request[16384];
 	size_t expected;
@@ -454,9 +482,14 @@ static void serve_test_request(int listener, int editing, const char *expected_t
 		     "POST /botTEST/editMessageText ") != NULL);
 	CHECK(strstr(request, "name=\"chat_id\"") != NULL);
 	CHECK(strstr(request, "name=\"text\"") != NULL);
-	if (strstr(request, expected_text) == NULL)
+	int matches_expected = strstr(request, expected_text) != NULL;
+	int matches_alternative = alternative_text != NULL &&
+		strstr(request, alternative_text) != NULL;
+	if (!matches_expected && !matches_alternative)
+	{
 		fprintf(stderr, "Test HTTP: testo atteso non trovato: %s\n", expected_text);
-	CHECK(strstr(request, expected_text) != NULL);
+	}
+	CHECK(matches_expected || matches_alternative);
 	if (strcmp(expected_text, "Connessione Telegram riuscita.") == 0) {
 		CHECK(strstr(request, "/temperatura") != NULL);
 		CHECK(strstr(request, "/alimentazione") != NULL);
@@ -466,6 +499,7 @@ static void serve_test_request(int listener, int editing, const char *expected_t
 		CHECK(strstr(request, "/aiuto") != NULL);
 	}
 	CHECK((strstr(request, "name=\"message_id\"") != NULL) == editing);
+	CHECK(monotonic_seconds(&last_test_request_time) == 0);
 	const char *body = "{\"ok\":true,\"result\":{\"message_id\":42}}";
 	char response[512];
 	int length = snprintf(response, sizeof(response),
@@ -475,6 +509,12 @@ static void serve_test_request(int listener, int editing, const char *expected_t
 	CHECK(length > 0 && (size_t)length < sizeof(response));
 	CHECK(send(client, response, (size_t)length, 0) == length);
 	CHECK(close(client) == 0);
+	return matches_expected ? 0 : 1;
+}
+
+static void serve_test_request(int listener, int editing, const char *expected_text)
+{
+	serve_test_request_either(listener, editing, expected_text, NULL);
 }
 
 static void serve_optional_get_updates(int listener)
@@ -663,6 +703,56 @@ static void test_rate_limit_blocks_all_requests(void)
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void test_poll_accepts_slow_response(void)
+{
+	struct sockaddr_in address;
+	int listener = open_test_listener(&address);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0)
+	{
+		alarm(15);
+		int client = accept(listener, NULL, NULL);
+		CHECK(client >= 0);
+		char request[1024] = {0};
+		ssize_t received = recv(client, request, sizeof(request) - 1, 0);
+		CHECK(received > 0);
+		CHECK(strncmp(request, "GET /botTEST/getUpdates?", 24) == 0);
+		unsigned int remaining = sleep(6);
+		CHECK(remaining == 0);
+		const char *body = "{\"ok\":true,\"result\":[]}";
+		char response[256];
+		int length = snprintf(response, sizeof(response),
+				      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+				      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+				      strlen(body), body);
+		CHECK(length > 0 && (size_t)length < sizeof(response));
+		CHECK(send(client, response, (size_t)length, 0) == length);
+		CHECK(close(client) == 0);
+		CHECK(close(listener) == 0);
+		_exit(0);
+	}
+
+	CHECK(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+	char base[64];
+	CHECK(snprintf(base, sizeof(base), "http://127.0.0.1:%u",
+		       ntohs(address.sin_port)) > 0);
+	telegram_connection_t connection = {0};
+	int64_t offset = 0;
+	unsigned int retry_seconds = 5;
+	dashboard_sample_t latest = {0};
+	live_view_t live_view = {0};
+	history_delivery_t history = {0};
+	CHECK(poll_telegram_updates(base, "TEST", "123", 123, "unused", &offset,
+				    &retry_seconds, &connection, &latest, 0,
+				    &live_view, &history, 0) == 0);
+	curl_global_cleanup();
+	CHECK(close(listener) == 0);
+	int status;
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void test_shutdown_notification_rate_limit(void)
 {
 	struct sockaddr_in address;
@@ -684,6 +774,11 @@ static void test_shutdown_notification_rate_limit(void)
 	CHECK(send_shutdown_notification(base, "TEST", "123", "arresto volontario",
 					 &connection) == 0);
 	double now;
+	CHECK(monotonic_seconds(&now) == 0);
+	connection.retry_after_until = now + 3;
+	CHECK(send_shutdown_notification(base, "TEST", "123", "tempo insufficiente",
+					 &connection) == -1);
+	CHECK(connection.connected == 1);
 	CHECK(monotonic_seconds(&now) == 0);
 	connection.retry_after_until = now + 30;
 	CHECK(send_shutdown_notification(base, "TEST", "123", "non inviare",
@@ -854,10 +949,12 @@ static void test_dashboard_lifecycle(void)
 	}
 	serve_test_request(listener, 0, "Connessione Telegram riuscita.");
 	serve_test_request(listener, 0, "Campione: first");
+	double first_dashboard_request = last_test_request_time;
 	interrupt_get_updates(listener);
 	write_sample(writer, "second", 1);
 	CHECK(fflush(writer) == 0);
 	serve_test_request(listener, 1, "Campione: second");
+	CHECK(last_test_request_time - first_dashboard_request >= 5.0);
 	char recovery[256];
 	CHECK(snprintf(recovery, sizeof(recovery),
 		       "Comunicazione Telegram interrotta: %s. Comunicazione ripristinata.",
@@ -871,8 +968,17 @@ static void test_dashboard_lifecycle(void)
 	serve_test_request(listener, 0, "Campione: second\n\n🌡 TEMPERATURE");
 	write_sample(writer, "third", 0);
 	CHECK(fflush(writer) == 0);
-	serve_test_request(listener, 1, "Campione: third\n\n🖥 SISTEMA LOCALE");
-	serve_test_request(listener, 1, "Campione: third\n\n🌡 TEMPERATURE");
+	int view_first = serve_test_request_either(
+		listener, 1, "Campione: third\n\n🖥 SISTEMA LOCALE",
+		"Campione: third\n\n🌡 TEMPERATURE");
+	if (view_first)
+	{
+		serve_test_request(listener, 1, "Campione: third\n\n🖥 SISTEMA LOCALE");
+	}
+	else
+	{
+		serve_test_request(listener, 1, "Campione: third\n\n🌡 TEMPERATURE");
+	}
 	serve_optional_get_updates(listener);
 	CHECK(kill(child, SIGTERM) == 0);
 	serve_test_request(listener, 0, "Dashboard Telegram disconnessa: richiesta di arresto (SIGTERM).");
@@ -999,6 +1105,7 @@ int main(void)
 	test_live_commands();
 	test_http_send_and_edit();
 	test_rate_limit_blocks_all_requests();
+	test_poll_accepts_slow_response();
 	test_shutdown_notification_rate_limit();
 	test_shutdown_during_rate_limited_updates();
 	test_long_history_resumes_after_rate_limit();

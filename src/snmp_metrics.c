@@ -24,6 +24,9 @@
  */
 #define ECC_CLOCK_OFFSET_DEFAULT_SECONDS (-(6L * 3600 + 58L * 60))
 
+/* Numero massimo di sensori per richiesta GET, per restare in un datagramma UDP. */
+#define SENSORS_PER_REQUEST 16
+
 /* Risultati di read_next_alarm_row (oltre a -1 per errore). */
 #define ALARM_TABLE_END 0
 #define ALARM_ROW_FOUND 1
@@ -176,14 +179,14 @@ static void initialize_metrics(fusion_module_metrics_t *metrics, const char *err
 }
 
 /**
- * Decodifica nei sensori i valori di una risposta GET.
+ * Decodifica nei sensori [first, first + count) i valori di una risposta GET.
  * Le variabili devono arrivare nello stesso ordine dei sensori richiesti;
  * ogni anomalia viene scritta nell'errore del sensore corrispondente.
  */
-static void decode_response(fusion_module_metrics_t *metrics,
+static void decode_response(fusion_module_metrics_t *metrics, size_t first, size_t count,
 			    const netsnmp_variable_list *variable)
 {
-	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
+	for (size_t i = first; i < first + count; i++) {
 		snmp_metric_t *metric = &metrics->sensors[i];
 
 		if (variable == NULL) {
@@ -215,18 +218,12 @@ static void decode_response(fusion_module_metrics_t *metrics,
 	}
 }
 
-int snmp_client_read_metrics(fusion_module_metrics_t *metrics)
+/**
+ * Legge con una sola richiesta GET i sensori [first, first + count).
+ * @return 0 se la risposta e valida, -1 altrimenti (metrics riempito con l'errore).
+ */
+static int read_sensor_range(fusion_module_metrics_t *metrics, size_t first, size_t count)
 {
-	if (metrics == NULL) {
-		errno = EINVAL;
-		return -1;
-	}
-	initialize_metrics(metrics, "Sessione SNMP non disponibile");
-	if (snmp_session == NULL) {
-		errno = EINVAL;
-		return -1;
-	}
-
 	// Crea una richiesta SNMP di tipo GET per leggere i sensori.
 	netsnmp_pdu *request = snmp_pdu_create(SNMP_MSG_GET);
 	if (request == NULL) {
@@ -234,7 +231,7 @@ int snmp_client_read_metrics(fusion_module_metrics_t *metrics)
 		errno = ENOMEM;
 		return -1;
 	}
-	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
+	for (size_t i = first; i < first + count; i++) {
 		netsnmp_variable_list *added = snmp_add_null_var(request, sensors[i].value,
 								 sensors[i].length);
 		if (added == NULL) {
@@ -260,9 +257,32 @@ int snmp_client_read_metrics(fusion_module_metrics_t *metrics)
 		return -1;
 	}
 
-	initialize_metrics(metrics, "OID assente nella risposta");
-	decode_response(metrics, response->variables);
+	decode_response(metrics, first, count, response->variables);
 	snmp_free_pdu(response);
+	return 0;
+}
+
+int snmp_client_read_metrics(fusion_module_metrics_t *metrics)
+{
+	if (metrics == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	initialize_metrics(metrics, "Sessione SNMP non disponibile");
+	if (snmp_session == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	initialize_metrics(metrics, "OID assente nella risposta");
+	for (size_t first = 0; first < FUSION_SENSOR_COUNT; first += SENSORS_PER_REQUEST) {
+		size_t remaining = FUSION_SENSOR_COUNT - first;
+		size_t count = remaining < SENSORS_PER_REQUEST ? remaining : SENSORS_PER_REQUEST;
+		int range_status = read_sensor_range(metrics, first, count);
+		if (range_status != 0) {
+			return -1;
+		}
+	}
 	return 0;
 }
 

@@ -6,10 +6,12 @@ FusionModule800 per Linux e WSL 2.
 ## Funzionalità
 
 - Campionamento periodico di CPU e traffico I/O del sistema locale.
-- Lettura SNMPv3 dei sensori ECC800 e degli allarmi attivi.
+- Lettura SNMPv3 di 50 sensori ECC800 (temperature, potenze, umidità,
+  sicurezza fisica, stato di UPS e batterie) e degli allarmi attivi.
 - Registrazione dei campioni e delle transizioni di allarme in CSV e log.
-- Dashboard Telegram opzionale, con viste per categoria, storico degli
-  allarmi e notifiche di apertura e rientro.
+- Dashboard Telegram opzionale, con viste per categoria (temperature,
+  alimentazione, sicurezza e stato UPS, sistema), storico degli allarmi e
+  notifiche di apertura e rientro.
 - Intervallo e durata della raccolta configurabili, con arresto tramite
   `Ctrl+C` o `SIGTERM`.
 
@@ -132,7 +134,7 @@ durata è inferiore all'intervallo, non viene registrato alcun campione.
 Il programma crea `output/` nella directory corrente se necessario e scrive un
 CSV e un log con nomi univoci. Ogni ciclo ha le colonne `timestamp`, `origine`,
 `metrica`, `valore`, `unita` ed `errore`: due righe per CPU/I/O locali, una per
-ognuno dei 15 OID del raccoglitore SNMP e tre conteggi (`alarms_critical`,
+ognuno dei 50 OID del raccoglitore SNMP e tre conteggi (`alarms_critical`,
 `alarms_major`, `alarms_minor`). Il timestamp identifica l'inizio del campione;
 le richieste SNMP seguono la lettura delle metriche locali, quindi i valori non
 sono necessariamente simultanei. Quando cambia l'elenco degli allarmi, il CSV
@@ -147,6 +149,7 @@ Il CSV è la sorgente dello storico consultabile da Telegram. Il log principale
 rimane in `output/`; se si specifica un CSV con `-o`, il log eventi
 `*.alarms.log` viene creato accanto a quel CSV. Anche il log eventi deve essere
 un nuovo file.
+
 
 Per impostazione predefinita il daemon sottrae 6 ore e 58 minuti dall'ora
 degli allarmi ECC800, sulla base della configurazione originaria. È un offset
@@ -182,16 +185,29 @@ loop/RAM e dispositivi a blocchi con dispositivi sottostanti; restano possibili
 limitazioni legate alla particolare topologia di storage. CPU e I/O sono del
 computer che esegue il programma, non dell'intero datacenter.
 
-I 15 sensori configurati sono letti insieme con una richiesta SNMP GET:
+I 50 sensori configurati (elencati in `include/fusion_sensors.h`) sono letti a
+ogni ciclo con più richieste SNMP GET da 16 OID ciascuna:
 
 | Metriche ECC800 | Indici | Unità |
 | --- | --- | --- |
-| Temperatura aria di mandata, ritorno e corridoio freddo | 4121, 4122 per ciascuna | °C |
+| Temperatura media aria di mandata, ritorno e corridoio freddo | 4121, 4122 per ciascuna | °C |
 | Potenza in ingresso PSU | 4121, 4122 | W |
 | Temperatura sensori ambientali | 4123, 4124 | °C |
+| Umidità dei sensori ambientali e relativa soglia minima | 4123, 4124 per ciascuna | % |
 | Potenza attiva in uscita UPS | 4118, 4119 | kW |
-| Carico UPS | 4118, 4119 | % |
+| Carico relativo UPS | 4118, 4119 | % |
 | Potenza in uscita del modulo DC | 111 | raw/10 |
+| Contatti di sicurezza (fumo, perdite d'acqua), uscita digitale e relè DO1/DO2 | 0 | state |
+| Stato UPS: comunicazione, modo di alimentazione, avvio, parallelo | 4118, 4119 | state |
+| Temperatura interna UPS | 4118, 4119 | °C |
+| Tensione di ingresso, bypass e uscita UPS; frequenza di ingresso | 4118, 4119 | V, Hz |
+| Stato, carica residua, tensione e corrente delle batterie UPS | 4118, 4119 | state, %, V, A |
+
+I sensori con unità `state` sono enumerazioni del MIB: il CSV conserva il codice
+numerico (per esempio 1 = open, 2 = closed) e la dashboard lo mostra con il
+nome (per esempio `chiuso`, `rete` o `in scarica`); un codice sconosciuto è
+indicato come `sconosciuto`. Se una richiesta GET fallisce, l'errore è
+registrato per tutti i sensori e la raccolta delle metriche locali continua.
 
 Gli indici sono quelli configurati nel progetto e potrebbero non corrispondere
 a quelli di un'altra installazione. Vengono applicate le scale indicate nel MIB.
@@ -210,7 +226,8 @@ scrive e aggiorna un unico messaggio Telegram con l'ultimo campione completo;
 inoltre invia un messaggio Telegram per ogni nuova transizione nel log
 `*.alarms.log` (sia apertura sia rientro).
 Il daemon continua a funzionare e salvare i dati senza dipendere da Telegram.
-La dashboard mostra CPU e I/O locali, temperature e alimentazione; i valori
+La dashboard mostra CPU e I/O locali, temperature, alimentazione, sicurezza e
+stato UPS, e i conteggi degli allarmi attivi; i valori
 non disponibili sono indicati come tali. I numeri sono arrotondati a due
 decimali; il CSV conserva la precisione originale.
 
@@ -245,7 +262,7 @@ Con `-t`, `Ctrl+C` arresta la raccolta e chiude CSV, log eventi, sessione SNMP
 e log principale. Il daemon comunica quindi l'esito alla dashboard, che tenta
 di inviare in chat l'avviso di arresto volontario e termina. Il completamento
 della durata, `SIGTERM` e gli errori hanno messaggi distinti. Il daemon attende
-la dashboard fino a 15 secondi; se la notifica non può essere inviata o la
+la dashboard fino a 30 secondi; se la notifica non può essere inviata o la
 dashboard non termina, segnala il problema sul terminale. La dashboard
 continua a rispettare l'eventuale `retry_after`: se il limite supera il tempo
 disponibile, non invia la richiesta. L'invio non può essere garantito in caso
@@ -263,18 +280,22 @@ creato dal daemon accanto al CSV. La dashboard legge il campione completo piu
 recente anche se e stato scritto prima dell'avvio, poi controlla il CSV e il
 log eventi circa ogni secondo. All'avvio la dashboard invia l'elenco dei comandi:
 
-- `/temperatura`, `/alimentazione`, `/sistema`: creano una vista della
-  categoria richiesta, aggiornata con i nuovi campioni. Solo l'ultima vista
-  richiesta continua ad aggiornarsi; la dashboard completa rimane attiva.
-- `/dashboard`: invia una copia dell'ultimo campione completo; il messaggio
-  principale della dashboard continua ad aggiornarsi.
+- `/temperatura`, `/alimentazione`, `/sicurezza`, `/sistema`: creano una vista
+  della categoria richiesta (`/sicurezza` mostra contatti di sicurezza, relè e
+  stato UPS), aggiornata con i nuovi campioni. Solo l'ultima vista
+  richiesta continua ad aggiornarsi; il messaggio principale rimane attivo.
+- `/dashboard`: invia un nuovo messaggio con il campione completo, che da quel
+  momento viene aggiornato al posto del precedente messaggio principale (che
+  resta in chat come fotografia). Come le altre viste, è sostituito dall'ultima
+  vista richiesta; in quel caso riprende l'aggiornamento il messaggio principale.
 - `/allarmi`: mostra gli ultimi dieci eventi del CSV, in ordine di registrazione.
 - `/aiuto` o `/start`: mostra i comandi disponibili.
 
 Le viste riportano l'ora del campione e non interrogano direttamente l'ECC800:
-usano i dati raccolti dal daemon. La vista di categoria viene aggiornata al
-massimo ogni due secondi; mentre è attiva, anche la dashboard completa viene
-aggiornata al massimo ogni due secondi per ridurre le richieste Telegram.
+usano i dati raccolti dal daemon. La dashboard principale viene aggiornata al
+massimo ogni cinque secondi, configurabili tramite la macro
+`TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS` in `src/telegram_dashboard.c`.
+La vista di categoria viene aggiornata al massimo ogni due secondi.
 Rete e limiti Telegram possono ritardare gli aggiornamenti; se il daemon si
 arresta, l'ora del campione rimane invariata. I messaggi delle viste
 precedenti rimangono in chat come fotografie non aggiornate.
@@ -312,6 +333,9 @@ Un invio puo essere ritardato da rete o limiti Telegram: in caso di errore
 la dashboard riprova e usa il campione piu recente, rispettando l'eventuale
 `retry_after` ricevuto. Durante un limite HTTP 429 sospende tutte le richieste
 del bot fino alla scadenza indicata, inclusi aggiornamenti e comandi.
+Le richieste Telegram hanno un timeout di connessione di 5 secondi e un timeout
+complessivo di 10 secondi, configurabili tramite le macro in
+`src/telegram_dashboard.c`; richieste lente possono ritardare gli aggiornamenti.
 Gli errori sono riportati sul terminale della
 dashboard. Se una risposta di creazione viene persa dopo che Telegram ha
 accettato il messaggio, un tentativo successivo puo creare un duplicato.

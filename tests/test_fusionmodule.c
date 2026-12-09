@@ -142,23 +142,23 @@ static void test_snmp_values(void)
 	netsnmp_pdu *response = snmp_pdu_create(SNMP_MSG_RESPONSE);
 	CHECK(response != NULL);
 	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
-		long value = i == 0 ? -217 : i == 6 ? 30 : i == 10 ? 10 :
-			i == 12 ? 114 : i == 14 ? 477 : 234;
+		long value = i == 0 ? -217 : i == 6 ? 30 : i == 14 ? 10 :
+			i == 16 ? 114 : i == 18 ? 477 : 234;
 		CHECK(snmp_pdu_add_variable(response, sensors[i].value, sensors[i].length,
 					    sensors[i].type, &value, sizeof(value)) != NULL);
 	}
 	fusion_module_metrics_t metrics;
 	initialize_metrics(&metrics, "missing");
-	decode_response(&metrics, response->variables);
+	decode_response(&metrics, 0, FUSION_SENSOR_COUNT, response->variables);
 	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++)
 		CHECK(metrics.sensors[i].error[0] == '\0');
 	CHECK(fabs(metrics.sensors[0].value - (-21.7)) < 0.00001);
 	CHECK(fabs(metrics.sensors[6].value - 30.0) < 0.00001);
-	CHECK(fabs(metrics.sensors[10].value - 1.0) < 0.00001);
-	CHECK(strcmp(metrics.sensors[10].unit, "kW") == 0);
-	CHECK(fabs(metrics.sensors[12].value - 11.4) < 0.00001);
-	CHECK(fabs(metrics.sensors[14].value - 47.7) < 0.00001);
-	CHECK(strcmp(metrics.sensors[14].unit, "raw/10") == 0);
+	CHECK(fabs(metrics.sensors[14].value - 1.0) < 0.00001);
+	CHECK(strcmp(metrics.sensors[14].unit, "kW") == 0);
+	CHECK(fabs(metrics.sensors[16].value - 11.4) < 0.00001);
+	CHECK(fabs(metrics.sensors[18].value - 47.7) < 0.00001);
+	CHECK(strcmp(metrics.sensors[18].unit, "raw/10") == 0);
 	snmp_free_pdu(response);
 }
 
@@ -176,7 +176,7 @@ static void test_snmp_invalid_values(void)
 				    ASN_INTEGER, &value, sizeof(value)) != NULL);
 	fusion_module_metrics_t metrics;
 	initialize_metrics(&metrics, "missing");
-	decode_response(&metrics, response->variables);
+	decode_response(&metrics, 0, FUSION_SENSOR_COUNT, response->variables);
 	CHECK(strstr(metrics.sensors[0].error, "non disponibile") != NULL);
 	CHECK(strstr(metrics.sensors[1].error, "Tipo") != NULL);
 	CHECK(strstr(metrics.sensors[2].error, "inatteso") != NULL);
