@@ -112,6 +112,115 @@ static void set_test_oids(void)
 	}
 }
 
+static void test_cpu_limit_state(void)
+{
+	FILE *log_file = tmpfile();
+	CHECK(log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	monitor_t monitor = {.log = &log, .cpu_state = CPU_LIMIT_UNKNOWN};
+	fusion_module_metrics_t metrics;
+	initialize_metrics(&metrics, "Timeout SNMP");
+	const cpu_limit_thresholds_t thresholds = CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER;
+	size_t sensor_index = 0;
+	int sensor_found = 0;
+	while (sensor_index < FUSION_SENSOR_COUNT && !sensor_found)
+	{
+		int comparison = strcmp(metrics.sensors[sensor_index].oid, thresholds.sensor_oid);
+		sensor_found = comparison == 0;
+		if (!sensor_found)
+		{
+			sensor_index++;
+		}
+	}
+	CHECK(sensor_index < FUSION_SENSOR_COUNT);
+	snmp_metric_t *sensor = &metrics.sensors[sensor_index];
+
+	CHECK(choose_cpu_state(&monitor, &metrics, "inizio") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_UNKNOWN);
+	CHECK(fseek(log_file, 0, SEEK_SET) == 0);
+	char line[512];
+	CHECK(fgets(line, sizeof(line), log_file) != NULL);
+	CHECK(strstr(line, "non disponibile") != NULL);
+	CHECK(fseek(log_file, 0, SEEK_END) == 0);
+
+	sensor->error[0] = '\0';
+	sensor->value = 37.9;
+	CHECK(choose_cpu_state(&monitor, &metrics, "ingresso leggero") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_LIGHT);
+	sensor->value = 38.9;
+	CHECK(choose_cpu_state(&monitor, &metrics, "ingresso medio") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_MEDIUM);
+	sensor->value = 40.0;
+	CHECK(choose_cpu_state(&monitor, &metrics, "salita") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_HIGH);
+
+	sensor->value = 39.1;
+	CHECK(choose_cpu_state(&monitor, &metrics, "isteresi") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_HIGH);
+	sensor->value = 39.0;
+	CHECK(choose_cpu_state(&monitor, &metrics, "rientro alto") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_MEDIUM);
+	sensor->value = 38.0;
+	CHECK(choose_cpu_state(&monitor, &metrics, "rientro medio") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_LIGHT);
+	sensor->value = 37.0;
+	CHECK(choose_cpu_state(&monitor, &metrics, "rientro leggero") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_NORMAL);
+
+	sensor->value = 39.9;
+	CHECK(choose_cpu_state(&monitor, &metrics, "salto alto") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_HIGH);
+	sensor->value = 37.0;
+	CHECK(choose_cpu_state(&monitor, &metrics, "salto normale") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_NORMAL);
+
+	monitor.cpu_state = CPU_LIMIT_HIGH;
+	strcpy(sensor->error, "Timeout SNMP");
+	CHECK(choose_cpu_state(&monitor, &metrics, "errore") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_HIGH);
+	monitor.cpu_state = (cpu_limit_state_t)999;
+	CHECK(choose_cpu_state(&monitor, &metrics, "stato invalido") == EXIT_FAILURE);
+	CHECK(monitor.cpu_state == (cpu_limit_state_t)999);
+	CHECK(daemon_log_close(&log) == 0);
+}
+
+static void test_cpu_state_logging(void)
+{
+	FILE *log_file = tmpfile();
+	CHECK(log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	monitor_t monitor = {.log = &log, .cpu_state = CPU_LIMIT_UNKNOWN};
+	fusion_module_metrics_t metrics;
+	initialize_metrics(&metrics, "missing");
+	const cpu_limit_thresholds_t thresholds = CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER;
+	metrics.sensors[0].oid = thresholds.sensor_oid;
+	metrics.sensors[0].error[0] = '\0';
+	metrics.sensors[0].value = 39.9;
+
+	CHECK(debug_cpu_state(&monitor, NULL) == EXIT_SUCCESS);
+	CHECK(update_cpu_state(&monitor, &metrics, "sample-1") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_HIGH);
+	CHECK(update_cpu_state(&monitor, &metrics, "sample-2") == EXIT_SUCCESS);
+	metrics.sensors[0].value = 37.0;
+	CHECK(update_cpu_state(&monitor, &metrics, "sample-3") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_NORMAL);
+
+	CHECK(fseek(log_file, 0, SEEK_SET) == 0);
+	char line[512];
+	CHECK(fgets(line, sizeof(line), log_file) != NULL);
+	CHECK(strstr(line, "Stato CPU iniziale: sconosciuto") != NULL);
+	CHECK(fgets(line, sizeof(line), log_file) != NULL);
+	CHECK(strstr(line, "Stato CPU aggiornato: limitazione alta; campione: sample-1") != NULL);
+	CHECK(fgets(line, sizeof(line), log_file) != NULL);
+	CHECK(strstr(line, "Stato CPU aggiornato: normale; campione: sample-3") != NULL);
+	CHECK(fgets(line, sizeof(line), log_file) == NULL);
+	CHECK(daemon_log_close(&log) == 0);
+
+	daemon_log_t invalid_log = {0};
+	monitor.log = &invalid_log;
+	CHECK(debug_cpu_state(&monitor, NULL) == EXIT_FAILURE);
+}
+
 static void test_parse_seconds(void)
 {
 	unsigned int value = 0;
@@ -692,6 +801,8 @@ static void test_snmp_timeout(void)
 
 int main(void)
 {
+	test_cpu_limit_state();
+	test_cpu_state_logging();
 	test_parse_seconds();
 	test_csv_escaping();
 	test_snmp_values();

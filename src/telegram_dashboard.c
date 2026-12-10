@@ -186,6 +186,12 @@ typedef struct {
 } live_view_t;
 
 typedef struct {
+	int64_t message_id;
+	int pending;
+	double next_send;
+} dashboard_delivery_t;
+
+typedef struct {
 	// Stato dell'invio dello storico allarmi.
 	int active;
 	int64_t update_id;
@@ -1691,6 +1697,7 @@ typedef struct {
 	const dashboard_sample_t *latest;
 	int have_sample;
 	live_view_t *live_view;
+	dashboard_delivery_t *dashboard;
 	history_delivery_t *history;
 	double now;
 } command_context_t;
@@ -1822,6 +1829,17 @@ static int respond_to_command(command_context_t *context, const char *message_te
 		context->live_view->pending = 0;
 		context->live_view->next_send = context->now + 2;
 	}
+	int dashboard_command = is_command(message_text, "/dashboard");
+	if (dashboard_command)
+	{
+		context->dashboard->message_id = response_message_id;
+		context->dashboard->pending = 0;
+		context->dashboard->next_send =
+		    context->now + TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS;
+		context->live_view->view = VIEW_NONE;
+		context->live_view->message_id = 0;
+		context->live_view->pending = 0;
+	}
 	return 0;
 }
 
@@ -1841,6 +1859,7 @@ static int respond_to_command(command_context_t *context, const char *message_te
  * @param latest Ultimo campione disponibile.
  * @param have_sample Indica se latest contiene un campione valido.
  * @param live_view Stato della vista di categoria, aggiornato dai comandi.
+ * @param dashboard Stato della dashboard principale, aggiornato dai comandi.
  * @param history Stato dello storico eventualmente in corso di invio.
  * @param now Istante monotono usato per programmare la vista.
  * @return 0 se gli aggiornamenti sono stati gestiti o l'arresto è in attesa,
@@ -1852,7 +1871,8 @@ static int process_telegram_updates(const char *body, long http_status, const ch
 				    int64_t *offset, unsigned int *retry_seconds,
 				    telegram_connection_t *connection,
 				    const dashboard_sample_t *latest, int have_sample,
-				    live_view_t *live_view, history_delivery_t *history, double now)
+				    live_view_t *live_view, dashboard_delivery_t *dashboard,
+				    history_delivery_t *history, double now)
 {
 	struct json_object *root = json_tokener_parse(body);
 	struct json_object *ok = NULL;
@@ -1890,6 +1910,7 @@ static int process_telegram_updates(const char *body, long http_status, const ch
 	    .latest = latest,
 	    .have_sample = have_sample,
 	    .live_view = live_view,
+	    .dashboard = dashboard,
 	    .history = history,
 	    .now = now
 	};
@@ -1979,6 +2000,7 @@ static int process_telegram_updates(const char *body, long http_status, const ch
  * @param latest Ultimo campione disponibile.
  * @param have_sample Indica se latest contiene un campione valido.
  * @param live_view Stato della vista di categoria.
+ * @param dashboard Stato della dashboard principale.
  * @param history Stato dello storico eventualmente in corso di invio.
  * @param now Istante monotono usato per programmare la vista.
  * @return 0 se la richiesta e l'elaborazione riescono, -1 per errore o rinvio,
@@ -1988,7 +2010,8 @@ static int poll_telegram_updates(const char *api_base, const char *token, const 
 				 int64_t authorized_chat_id, const char *csv_path, int64_t *offset,
 				 unsigned int *retry_seconds, telegram_connection_t *connection,
 				 const dashboard_sample_t *latest, int have_sample,
-				 live_view_t *live_view, history_delivery_t *history, double now)
+				 live_view_t *live_view, dashboard_delivery_t *dashboard,
+				 history_delivery_t *history, double now)
 {
 	int deferred = defer_rate_limited_request(connection, retry_seconds);
 	if (deferred != 0)
@@ -2037,7 +2060,7 @@ static int poll_telegram_updates(const char *api_base, const char *token, const 
 	}
 	int result = process_telegram_updates(
 	    response.data, http_status, api_base, token, chat_id, authorized_chat_id, csv_path,
-	    offset, retry_seconds, connection, latest, have_sample, live_view, history, now);
+	    offset, retry_seconds, connection, latest, have_sample, live_view, dashboard, history, now);
 	int rate_limit_status = 0;
 	if (http_status == 429)
 	{
@@ -2443,10 +2466,8 @@ typedef struct {
 	dashboard_sample_t latest;	 // Ultimo campione completo letto.
 	int have_sample;		 // Indica se latest contiene un campione valido.
 	live_view_t live_view;		 // Stato della vista dettagliata attiva.
+	dashboard_delivery_t dashboard;	 // Stato della dashboard principale.
 	history_delivery_t history;	 // Stato dell'invio dello storico allarmi.
-	int dashboard_pending;		 // Indica se la dashboard deve essere aggiornata.
-	int64_t dashboard_message_id;	 // ID del messaggio dashboard; 0 se non ancora creato.
-	double next_dashboard_send;	 // Prossimo istante consentito per la dashboard.
 	char pending_alarm[DASHBOARD_SIZE]; // Testo dell'allarme in attesa di invio.
 	int alarm_pending;		 // Indica se pending_alarm contiene un allarme da inviare.
 	double next_alarm_send;		 // Prossimo istante consentito per un allarme.
@@ -2510,7 +2531,7 @@ static int read_dashboard_inputs(dashboard_context_t *context)
 	{
 		// Aggiorna il dashboard quando sono disponibili nuovi campioni.
 		context->have_sample = 1;
-		context->dashboard_pending = 1;
+		context->dashboard.pending = 1;
 
 		if (context->live_view.view != VIEW_NONE)
 		{
@@ -2604,7 +2625,7 @@ static int send_connection_status(dashboard_context_t *context, double *now)
 
 static int send_pending_dashboard(dashboard_context_t *context, double *now)
 {
-	if (!context->dashboard_pending || *now < context->next_dashboard_send)
+	if (!context->dashboard.pending || *now < context->dashboard.next_send)
 	{
 		return 0;
 	}
@@ -2617,10 +2638,10 @@ static int send_pending_dashboard(dashboard_context_t *context, double *now)
 		return -1;
 	}
 	unsigned int retry_seconds = 5;
-	int was_new = context->dashboard_message_id == 0;
+	int was_new = context->dashboard.message_id == 0;
 	telegram_result_t send_result =
 	    send_dashboard(context->api_base, context->token, context->chat_id, text,
-			   &context->dashboard_message_id, &retry_seconds, &context->connection);
+			   &context->dashboard.message_id, &retry_seconds, &context->connection);
 	int clock_status = update_dashboard_clock(context, now);
 	if (clock_status != 0)
 	{
@@ -2632,18 +2653,18 @@ static int send_pending_dashboard(dashboard_context_t *context, double *now)
 		{
 			fprintf(stderr, "Dashboard Telegram creata.\n");
 		}
-		context->dashboard_pending = 0;
-		context->next_dashboard_send = *now + TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS;
+		context->dashboard.pending = 0;
+		context->dashboard.next_send = *now + TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS;
 	}
 	else if (send_result == TELEGRAM_MESSAGE_NOT_FOUND)
 	{
 		fprintf(stderr, "Telegram: messaggio non trovato; ne verra creato uno nuovo.\n");
-		context->dashboard_message_id = 0;
-		context->next_dashboard_send = *now + 1;
+		context->dashboard.message_id = 0;
+		context->dashboard.next_send = *now + 1;
 	}
 	else
 	{
-		context->next_dashboard_send = *now + retry_seconds;
+		context->dashboard.next_send = *now + retry_seconds;
 	}
 	return 0;
 }
@@ -2729,7 +2750,8 @@ static int receive_dashboard_commands(dashboard_context_t *context, double *now)
 	int update_status = poll_telegram_updates(
 	    context->api_base, context->token, context->chat_id, context->authorized_chat_id,
 	    context->csv_path, &context->update_offset, &retry_seconds, &context->connection,
-	    &context->latest, context->have_sample, &context->live_view, &context->history, *now);
+	    &context->latest, context->have_sample, &context->live_view, &context->dashboard,
+	    &context->history, *now);
 	if (update_status == -2)
 	{
 		context->stop_reason = "errore nella risposta a un comando";
@@ -2898,10 +2920,8 @@ static int run_dashboard(FILE *csv, FILE *events, const char *csv_path, const ch
 		// reader e latest sono inizializzati implicitamente a zero.
 		.have_sample = 0, // Indica se è già disponibile un campione.
 		.live_view = {0}, // Stato della visualizzazione in tempo reale.
+		.dashboard = {0}, // Stato della dashboard principale.
 		.history = {0}, // Stato e dati della visualizzazione storica.
-		.dashboard_pending = 0, // Indica se un aggiornamento dashboard è in attesa.
-		.dashboard_message_id = 0, // ID del messaggio dashboard da aggiornare.
-		.next_dashboard_send = 0, // Istante del prossimo invio dashboard.
 		.pending_alarm = {0}, // Allarme in attesa di invio.
 		.alarm_pending = 0, // Indica se un allarme è in attesa.
 		.next_alarm_send = 0, // Istante del prossimo invio di un allarme.

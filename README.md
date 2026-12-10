@@ -348,6 +348,22 @@ L'uso della dashboard invia le metriche, i timestamp e i testi degli allarmi
 ai server Telegram. Verificare che cio sia consentito per i dati monitorati.
 Non implementa allerte a soglia, controllo cgroups v2 o power-capping basato
 sugli allarmi.
+In `include/fusion_thresholds.h` sono definite quattro fasce per una futura
+limitazione CPU dei processi non critici, basate sulla temperatura
+`hwTempHumTempSensor.4123`:
+
+| Fascia | Ingresso in salita | Rientro in discesa |
+| --- | --- | --- |
+| Normale | Prima lettura valida sotto 37,9 °C | — |
+| Leggera | ≥ 37,9 °C | ≤ 37,0 °C |
+| Media | ≥ 38,9 °C | ≤ 38,0 °C |
+| Alta | ≥ 39,9 °C | ≤ 39,0 °C |
+
+Il daemon calcola la fascia in memoria; prima della prima lettura valida lo
+stato è sconosciuto. Se il sensore non è disponibile, conserva lo stato
+precedente e registra l'errore. Il log principale riporta lo stato iniziale
+e le successive variazioni, con il timestamp del campione. Gli allarmi non
+influiscono ancora sulla fascia e non viene applicata alcuna limitazione CPU.
 
 ## Test del carico
 

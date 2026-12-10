@@ -235,6 +235,7 @@ static void test_alarm_presentation(void)
 }
 
 static void serve_test_request(int listener, int editing, const char *expected_text);
+static void serve_rate_limit(int listener, unsigned int delay, int control_fd);
 static int open_test_listener(struct sockaddr_in *address);
 
 static void test_legacy_alarm_notifications(void)
@@ -340,10 +341,11 @@ static void test_alarm_history_command(void)
 	telegram_connection_t connection = {0};
 	dashboard_sample_t latest = {0};
 	live_view_t live_view = {0};
+	dashboard_delivery_t dashboard = {0};
 	history_delivery_t delivery = {0};
 	CHECK(process_telegram_updates(updates, 200, base, "TEST", "123", 123,
 				       csv_path, &offset, &retry_seconds, &connection,
-				       &latest, 0, &live_view, &delivery, 0) == 0);
+				       &latest, 0, &live_view, &dashboard, &delivery, 0) == 0);
 	CHECK(offset == 7);
 	curl_global_cleanup();
 	CHECK(close(listener) == 0);
@@ -379,6 +381,9 @@ static void test_live_commands(void)
 		serve_test_request(listener, 0, "Campione: latest\n\n🌡 TEMPERATURE");
 		serve_test_request(listener, 0, "Campione non ancora disponibile");
 		serve_test_request(listener, 0, "ALLARMI ATTIVI");
+		serve_test_request(listener, 0, "Campione non ancora disponibile");
+		serve_test_request(listener, 1, "ALLARMI ATTIVI");
+		serve_rate_limit(listener, 1, -1);
 		close(listener);
 		_exit(0);
 	}
@@ -399,27 +404,62 @@ static void test_live_commands(void)
 	unsigned int retry_seconds = 5;
 	telegram_connection_t connection = {0};
 	live_view_t live_view = {0};
+	dashboard_delivery_t dashboard = {.message_id = 99};
 	history_delivery_t delivery = {0};
 	CHECK(process_telegram_updates(updates, 200, base, "TEST", "123", 123,
 				       "unused", &offset, &retry_seconds, &connection,
-				       &sample, 1, &live_view, &delivery, 10) == 0);
+				       &sample, 1, &live_view, &dashboard, &delivery, 10) == 0);
 	CHECK(offset == 8);
 	CHECK(live_view.view == VIEW_TEMPERATURE && live_view.message_id == 42);
 	CHECK(live_view.pending == 0 && live_view.next_send == 12);
+	CHECK(dashboard.message_id == 42);
 	const char *no_sample =
 		"{\"ok\":true,\"result\":[{\"update_id\":8,\"message\":"
 		"{\"chat\":{\"id\":123},\"text\":\"/sistema\"}}]}";
 	CHECK(process_telegram_updates(no_sample, 200, base, "TEST", "123", 123,
 				       "unused", &offset, &retry_seconds, &connection,
-				       &sample, 0, &live_view, &delivery, 20) == 0);
+				       &sample, 0, &live_view, &dashboard, &delivery, 20) == 0);
 	CHECK(offset == 9 && live_view.view == VIEW_SYSTEM && live_view.message_id == 42);
 	const char *dashboard_request =
 		"{\"ok\":true,\"result\":[{\"update_id\":9,\"message\":"
 		"{\"chat\":{\"id\":123},\"text\":\"/dashboard\"}}]}";
 	CHECK(process_telegram_updates(dashboard_request, 200, base, "TEST", "123", 123,
 				       "unused", &offset, &retry_seconds, &connection,
-				       &sample, 1, &live_view, &delivery, 30) == 0);
-	CHECK(offset == 10 && live_view.view == VIEW_DASHBOARD && live_view.message_id == 42);
+				       &sample, 1, &live_view, &dashboard, &delivery, 30) == 0);
+	CHECK(offset == 10 && live_view.view == VIEW_NONE && live_view.pending == 0);
+	CHECK(dashboard.message_id == 42 && dashboard.pending == 0 && dashboard.next_send == 35);
+	const char *dashboard_no_sample =
+		"{\"ok\":true,\"result\":[{\"update_id\":10,\"message\":"
+		"{\"chat\":{\"id\":123},\"text\":\"/dashboard\"}}]}";
+	CHECK(process_telegram_updates(dashboard_no_sample, 200, base, "TEST", "123", 123,
+				       "unused", &offset, &retry_seconds, &connection,
+				       &sample, 0, &live_view, &dashboard, &delivery, 40) == 0);
+	CHECK(offset == 11 && dashboard.message_id == 42);
+	dashboard_context_t context = {
+		.api_base = base,
+		.token = "TEST",
+		.chat_id = "123",
+		.latest = sample,
+		.have_sample = 1,
+		.dashboard = dashboard,
+		.connection = connection
+	};
+	context.dashboard.pending = 1;
+	double now = 45;
+	CHECK(send_pending_dashboard(&context, &now) == 0);
+	CHECK(context.dashboard.message_id == 42 && context.dashboard.pending == 0);
+	live_view.view = VIEW_SYSTEM;
+	live_view.message_id = 43;
+	dashboard.message_id = 99;
+	dashboard.pending = 1;
+	const char *failed_dashboard =
+		"{\"ok\":true,\"result\":[{\"update_id\":11,\"message\":"
+		"{\"chat\":{\"id\":123},\"text\":\"/dashboard\"}}]}";
+	CHECK(process_telegram_updates(failed_dashboard, 200, base, "TEST", "123", 123,
+				       "unused", &offset, &retry_seconds, &connection,
+				       &sample, 1, &live_view, &dashboard, &delivery, 50) == -1);
+	CHECK(offset == 11 && dashboard.message_id == 99 && dashboard.pending == 1);
+	CHECK(live_view.view == VIEW_SYSTEM && live_view.message_id == 43);
 	curl_global_cleanup();
 	CHECK(close(listener) == 0);
 	int status;
@@ -692,10 +732,11 @@ static void test_rate_limit_blocks_all_requests(void)
 	int64_t offset = 0;
 	dashboard_sample_t latest = {0};
 	live_view_t live_view = {0};
+	dashboard_delivery_t dashboard = {0};
 	history_delivery_t delivery = {0};
 	CHECK(poll_telegram_updates(base, "TEST", "123", 123, "unused", &offset,
 				    &retry_seconds, &connection, &latest, 0,
-				    &live_view, &delivery, 0) == -1);
+				    &live_view, &dashboard, &delivery, 0) == -1);
 	curl_global_cleanup();
 	CHECK(close(listener) == 0);
 	int status;
@@ -742,10 +783,11 @@ static void test_poll_accepts_slow_response(void)
 	unsigned int retry_seconds = 5;
 	dashboard_sample_t latest = {0};
 	live_view_t live_view = {0};
+	dashboard_delivery_t dashboard = {0};
 	history_delivery_t history = {0};
 	CHECK(poll_telegram_updates(base, "TEST", "123", 123, "unused", &offset,
 				    &retry_seconds, &connection, &latest, 0,
-				    &live_view, &history, 0) == 0);
+				    &live_view, &dashboard, &history, 0) == 0);
 	curl_global_cleanup();
 	CHECK(close(listener) == 0);
 	int status;
@@ -819,10 +861,11 @@ static void test_shutdown_during_rate_limited_updates(void)
 	unsigned int retry_seconds = 5;
 	dashboard_sample_t latest = {0};
 	live_view_t live_view = {0};
+	dashboard_delivery_t dashboard = {0};
 	history_delivery_t history = {0};
 	CHECK(poll_telegram_updates(base, "TEST", "123", 123, "unused", &offset,
 				    &retry_seconds, &connection, &latest, 0,
-				    &live_view, &history, 0) == -1);
+				    &live_view, &dashboard, &history, 0) == -1);
 	CHECK(retry_seconds == 30 && connection.retry_after_until > 0);
 	CHECK(send_shutdown_notification(base, "TEST", "123", "non inviare",
 					 &connection) == -1);
@@ -885,16 +928,17 @@ static void test_long_history_resumes_after_rate_limit(void)
 	telegram_connection_t connection = {0};
 	dashboard_sample_t sample = {0};
 	live_view_t live_view = {0};
+	dashboard_delivery_t dashboard = {0};
 	history_delivery_t delivery = {0};
 	CHECK(process_telegram_updates(updates, 200, base, "TEST", "123", 123, path,
 				       &offset, &retry_seconds, &connection, &sample, 0,
-				       &live_view, &delivery, 0) == -1);
+				       &live_view, &dashboard, &delivery, 0) == -1);
 	CHECK(offset == 0 && delivery.active && delivery.position > 0);
 	CHECK(retry_seconds == 1);
 	sleep(2);
 	CHECK(process_telegram_updates(updates, 200, base, "TEST", "123", 123, path,
 				       &offset, &retry_seconds, &connection, &sample, 0,
-				       &live_view, &delivery, 2) == 0);
+				       &live_view, &dashboard, &delivery, 2) == 0);
 	CHECK(offset == 11 && !delivery.active);
 	curl_global_cleanup();
 	CHECK(close(listener) == 0);
@@ -996,7 +1040,7 @@ static void test_managed_dashboard_shutdown(void)
 {
 	const char reasons[] = {TELEGRAM_STOP_USER, TELEGRAM_STOP_ERROR};
 	const char *messages[] = {
-		"raccolta terminata correttamente su richiesta dell'utente (Ctrl+C)",
+		"raccolta terminata correttamente da terminale (Ctrl+C)",
 		"raccolta terminata con errore"
 	};
 	for (size_t i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {

@@ -17,6 +17,8 @@
 #include "metrics.h"
 #include "snmp_metrics.h"
 #include "telegram_control.h"
+#include "fusion_thresholds.h"
+
 
 #define PATH_SIZE 4096
 #define ALARM_POLL_SECONDS 3
@@ -52,6 +54,8 @@ typedef struct {
 	struct timespec finish;
 
 	alarm_tracker_t alarm_tracker;
+
+	cpu_limit_state_t cpu_state;
 } monitor_t;
 
 /* Risorse aperte durante l'avvio, da chiudere in ordine inverso. */
@@ -753,6 +757,168 @@ static int finish_is_before_next_sample(const monitor_t *monitor)
 	return seconds_after_finish > 0;
 }
 
+int metrics_get_sensor_value(const fusion_module_metrics_t *metrics,
+                             const char *sensor_oid,
+                             double *value)
+{
+    for (int i = 0; i < FUSION_SENSOR_COUNT; i++)
+    {
+        int confronto = strcmp(metrics->sensors[i].oid, sensor_oid);
+        if (confronto == 0)
+        {
+            if (metrics->sensors[i].error[0] != '\0')
+            {
+                return -1;
+            }
+
+            *value = metrics->sensors[i].value;
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+int choose_cpu_state(monitor_t *monitor,
+                     const fusion_module_metrics_t *metrics,
+                     const char *timestamp)
+{
+	const cpu_limit_thresholds_t thresholds = CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER;
+	int valid_state = monitor->cpu_state >= CPU_LIMIT_UNKNOWN &&
+			  monitor->cpu_state <= CPU_LIMIT_HIGH;
+	if (!valid_state)
+	{
+		return report_error(monitor->log, "Stato di limitazione CPU non valido.",
+				    "ERRORE: stato di limitazione CPU non valido");
+	}
+
+	double sensor_value;
+	int sensor_status = metrics_get_sensor_value(metrics, thresholds.sensor_oid, &sensor_value);
+	if (sensor_status != 0)
+	{
+		int log_status = daemon_log_write(monitor->log,
+						  "Sensore %s non disponibile al campione %s; "
+						  "stato CPU invariato.",
+						  thresholds.sensor_oid, timestamp);
+		if (log_status != 0)
+		{
+			fprintf(stderr, "Errore scrittura log sensore temperatura.\n");
+			return EXIT_FAILURE;
+		}
+		return EXIT_SUCCESS;
+	}
+
+	if (monitor->cpu_state == CPU_LIMIT_UNKNOWN)
+	{
+		monitor->cpu_state = CPU_LIMIT_NORMAL;
+	}
+
+	int cpu_state_has_changed = 1;
+	while (cpu_state_has_changed)
+	{
+		cpu_limit_state_t previous_state = monitor->cpu_state;
+		switch (monitor->cpu_state)
+		{
+		case CPU_LIMIT_NORMAL:
+			if (sensor_value >= thresholds.light.enter)
+			{
+				monitor->cpu_state = CPU_LIMIT_LIGHT;
+			}
+			break;
+		case CPU_LIMIT_LIGHT:
+			if (sensor_value >= thresholds.medium.enter)
+			{
+				monitor->cpu_state = CPU_LIMIT_MEDIUM;
+			}
+			else if (sensor_value <= thresholds.light.exit)
+			{
+				monitor->cpu_state = CPU_LIMIT_NORMAL;
+			}
+			break;
+		case CPU_LIMIT_MEDIUM:
+			if (sensor_value >= thresholds.high.enter)
+			{
+				monitor->cpu_state = CPU_LIMIT_HIGH;
+			}
+			else if (sensor_value <= thresholds.medium.exit)
+			{
+				monitor->cpu_state = CPU_LIMIT_LIGHT;
+			}
+			break;
+		case CPU_LIMIT_HIGH:
+			if (sensor_value <= thresholds.high.exit)
+			{
+				monitor->cpu_state = CPU_LIMIT_MEDIUM;
+			}
+			break;
+		default:
+			return report_error(monitor->log, "Stato di limitazione CPU non valido.",
+					    "ERRORE: stato di limitazione CPU non valido");
+		}
+		cpu_state_has_changed = monitor->cpu_state != previous_state;
+	}
+	return EXIT_SUCCESS;
+}
+
+static int debug_cpu_state(monitor_t *monitor, const char *timestamp)
+{
+	const char *state_name;
+	switch (monitor->cpu_state)
+	{
+	case CPU_LIMIT_UNKNOWN:
+		state_name = "sconosciuto";
+		break;
+	case CPU_LIMIT_NORMAL:
+		state_name = "normale";
+		break;
+	case CPU_LIMIT_LIGHT:
+		state_name = "limitazione leggera";
+		break;
+	case CPU_LIMIT_MEDIUM:
+		state_name = "limitazione media";
+		break;
+	case CPU_LIMIT_HIGH:
+		state_name = "limitazione alta";
+		break;
+	default:
+		return report_error(monitor->log, "Stato di limitazione CPU non valido.",
+				    "ERRORE: stato di limitazione CPU non valido");
+	}
+
+	int log_status;
+	if (timestamp == NULL)
+	{
+		log_status = daemon_log_write(monitor->log, "Stato CPU iniziale: %s", state_name);
+	}
+	else
+	{
+		log_status = daemon_log_write(monitor->log, "Stato CPU aggiornato: %s; campione: %s",
+					      state_name, timestamp);
+	}
+	if (log_status != 0)
+	{
+		fprintf(stderr, "Errore scrittura log stato CPU.\n");
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+static int update_cpu_state(monitor_t *monitor, const fusion_module_metrics_t *metrics,
+			    const char *timestamp)
+{
+	cpu_limit_state_t previous_state = monitor->cpu_state;
+	int choose_status = choose_cpu_state(monitor, metrics, timestamp);
+	if (choose_status != EXIT_SUCCESS)
+	{
+		return EXIT_FAILURE;
+	}
+	if (monitor->cpu_state != previous_state)
+	{
+		return debug_cpu_state(monitor, timestamp);
+	}
+	return EXIT_SUCCESS;
+}
+
 /**
  * Esegue un campione completo: metriche locali, sensori SNMP, allarmi e
  * scrittura nel CSV.
@@ -807,6 +973,14 @@ static int take_sample(monitor_t *monitor)
 	if (alarms_status != EXIT_SUCCESS) {
 		return EXIT_FAILURE;
 	}
+
+
+	
+	int choose_state_status = update_cpu_state(monitor, &metrics, timestamp);
+	if(choose_state_status != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+	
 
 	alarm_counts_t alarm_counts = count_alarm_levels(monitor->alarm_tracker.alarms,
 							 monitor->alarm_tracker.count);
@@ -873,6 +1047,11 @@ static int prepare_monitor(monitor_t *monitor)
 	// prepara le scadenze che verranno usate nel ciclo di campionamento
 	int first_sample_status = schedule_first_sample(monitor);
 	if (first_sample_status != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+	int cpu_state_log_status = debug_cpu_state(monitor, NULL);
+	if (cpu_state_log_status != EXIT_SUCCESS)
+	{
 		return EXIT_FAILURE;
 	}
 	return EXIT_SUCCESS;
@@ -1727,6 +1906,7 @@ int main(int argc, char **argv)
 		.log = &log,
 		.interval = options.interval,
 		.duration = options.duration,
+		.cpu_state = CPU_LIMIT_UNKNOWN,
 	};
 	int prepare_status = prepare_monitor(&monitor);
 	if (prepare_status != EXIT_SUCCESS)
