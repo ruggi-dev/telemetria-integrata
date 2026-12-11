@@ -585,7 +585,9 @@ static void test_monitor_setup_errors(void)
 	CHECK(existing != NULL);
 	char line[256];
 	CHECK(fgets(line, sizeof(line), existing) != NULL);
-	CHECK(strcmp(line, "originale\n") == 0);
+	/* Il CSV esistente viene sovrascritto: resta solo la nuova intestazione. */
+	CHECK(strcmp(line, "\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n") == 0);
+	CHECK(fgets(line, sizeof(line), existing) == NULL);
 	CHECK(fclose(existing) == 0);
 	CHECK(unlink(path) == 0);
 
@@ -718,12 +720,19 @@ static void test_snmp_timeout(void)
 	if (mib_dir == NULL || mib_dir[0] == '\0') {
 		const char *home = getenv("HOME");
 		CHECK(home != NULL);
-		int n = snprintf(mib, sizeof(mib), "%s/MIB", home);
+		int n = snprintf(mib, sizeof(mib), "%s/%s", home, ECC_DEFAULT_MIB_SUBDIR);
 		CHECK(n >= 0 && (size_t)n < sizeof(mib));
 		mib_dir = mib;
 	}
-	CHECK(snmp_client_init(host, "testuser", "noAuthNoPriv", NULL, NULL, NULL,
-			       NULL, mib_dir) == 0);
+	snmp_config_t config = {
+		.host = host,
+		.user = "testuser",
+		.sec_level = "noAuthNoPriv",
+		.mib_dirs = mib_dir,
+		.timeout_seconds = ECC_SNMP_DEFAULT_TIMEOUT_SECONDS,
+		.retries = ECC_SNMP_DEFAULT_RETRIES,
+	};
+	CHECK(snmp_client_init(&config) == 0);
 	mock_alarm_walk = 1;
 	mock_alarm_step = 0;
 	active_alarm_t alarms[SNMP_MAX_ACTIVE_ALARMS];
@@ -799,6 +808,135 @@ static void test_snmp_timeout(void)
 	CHECK(close(sink) == 0);
 }
 
+static options_result_t parse_test_args(program_options_t *options, int argc,
+					char *argv[])
+{
+	return parse_options(argc, argv, options);
+}
+
+static void test_non_negative_int(void)
+{
+	unsigned int value = 99;
+	CHECK(parse_non_negative_int("0", UINT_MAX, &value) == 0);
+	CHECK(value == 0);
+	CHECK(parse_non_negative_int("7", UINT_MAX, &value) == 0);
+	CHECK(value == 7);
+	CHECK(parse_non_negative_int("-1", UINT_MAX, &value) == -1);
+	CHECK(parse_non_negative_int("x", UINT_MAX, &value) == -1);
+	CHECK(parse_non_negative_int("5", 4, &value) == -1);
+}
+
+static void test_cli_options(void)
+{
+	program_options_t options = {0};
+	char *unknown[] = {"fusionmodule-daemon", "-c", "x"};
+	CHECK(parse_test_args(&options, 3, unknown) == OPTIONS_INVALID);
+
+	char *bad_interval[] = {"fusionmodule-daemon", "-i", "0"};
+	CHECK(parse_test_args(&options, 3, bad_interval) == OPTIONS_INVALID);
+	char *text_interval[] = {"fusionmodule-daemon", "-i", "abc"};
+	CHECK(parse_test_args(&options, 3, text_interval) == OPTIONS_INVALID);
+
+	memset(&options, 0, sizeof(options));
+	char *good_timing[] = {"fusionmodule-daemon", "-i", "5", "-d", "60",
+			       "-T", "3", "-r", "0"};
+	CHECK(parse_test_args(&options, 9, good_timing) == OPTIONS_OK);
+	CHECK(options.interval == 5);
+	CHECK(options.duration == 60);
+	CHECK(options.snmp_timeout_seconds == 3);
+	CHECK(options.snmp_retries == 0);
+
+	memset(&options, 0, sizeof(options));
+	char *bad_timeout[] = {"fusionmodule-daemon", "-T", "0"};
+	CHECK(parse_test_args(&options, 3, bad_timeout) == OPTIONS_INVALID);
+	char *bad_retries[] = {"fusionmodule-daemon", "-r", "-1"};
+	CHECK(parse_test_args(&options, 3, bad_retries) == OPTIONS_INVALID);
+
+	memset(&options, 0, sizeof(options));
+	char *telegram[] = {"fusionmodule-daemon", "-t", "--check"};
+	CHECK(parse_test_args(&options, 3, telegram) == OPTIONS_OK);
+	CHECK(options.enable_telegram_monitor == 1);
+	CHECK(options.check_only == 1);
+
+	memset(&options, 0, sizeof(options));
+	char *positional[] = {"fusionmodule-daemon", "-u", "utente", "192.0.2.10"};
+	CHECK(parse_test_args(&options, 4, positional) == OPTIONS_OK);
+	CHECK(strcmp(options.ecc_host, "192.0.2.10") == 0);
+	CHECK(strcmp(options.snmp_user, "utente") == 0);
+
+	memset(&options, 0, sizeof(options));
+	char *two_positional[] = {"fusionmodule-daemon", "a", "b"};
+	CHECK(parse_test_args(&options, 3, two_positional) == OPTIONS_INVALID);
+	char *host_and_positional[] = {"fusionmodule-daemon", "-H", "a", "b"};
+	CHECK(parse_test_args(&options, 4, host_and_positional) == OPTIONS_INVALID);
+
+	memset(&options, 0, sizeof(options));
+	options.ecc_host = "da-variabile";
+	char *flag_over_env[] = {"fusionmodule-daemon", "-H", "da-flag"};
+	CHECK(parse_test_args(&options, 3, flag_over_env) == OPTIONS_OK);
+	CHECK(strcmp(options.ecc_host, "da-flag") == 0);
+
+	memset(&options, 0, sizeof(options));
+	char *help[] = {"fusionmodule-daemon", "-h"};
+	CHECK(parse_test_args(&options, 2, help) == OPTIONS_HELP_SHOWN);
+	char *version[] = {"fusionmodule-daemon", "-V"};
+	CHECK(parse_test_args(&options, 2, version) == OPTIONS_VERSION_SHOWN);
+
+	memset(&options, 0, sizeof(options));
+	char *flags[] = {"fusionmodule-daemon", "-u", "u", "-l", "authPriv",
+			 "-a", "SHA", "-A", "passauth", "-x", "AES", "-X", "passpriv",
+			 "-E", "0102", "-m", "ALL", "-M", "/tmp"};
+	CHECK(parse_test_args(&options, 19, flags) == OPTIONS_OK);
+	CHECK(strcmp(options.snmp_sec_level, "authPriv") == 0);
+	CHECK(strcmp(options.snmp_auth_pass, "passauth") == 0);
+	CHECK(strcmp(options.snmp_priv_pass, "passpriv") == 0);
+	CHECK(strcmp(options.snmp_context_engine_id, "0102") == 0);
+	CHECK(strcmp(options.mib_modules, "ALL") == 0);
+	CHECK(strcmp(options.mib_dir, "/tmp") == 0);
+}
+
+static void test_required_options(void)
+{
+	program_options_t options = {0};
+	options.ecc_host = "192.0.2.10";
+	options.snmp_user = "utente";
+	options.snmp_sec_level = "noAuthNoPriv";
+	CHECK(check_required_options(&options) == 0);
+
+	options.snmp_sec_level = "livelloinesistente";
+	CHECK(check_required_options(&options) == -1);
+
+	options.snmp_sec_level = "authPriv";
+	options.snmp_auth_proto = "SHA";
+	options.snmp_auth_pass = "password1";
+	options.snmp_priv_proto = "AES";
+	CHECK(check_required_options(&options) == -1);
+	options.snmp_priv_pass = "password2";
+	CHECK(check_required_options(&options) == 0);
+}
+
+static void test_csv_overwrite(void)
+{
+	const char *path = "/tmp/fusionmodule_test_overwrite.csv";
+	FILE *old = fopen(path, "w");
+	CHECK(old != NULL);
+	CHECK(fputs("vecchio contenuto\n", old) >= 0);
+	CHECK(fclose(old) == 0);
+
+	daemon_resources_t resources = {0};
+	CHECK(open_csv_file(&resources, path) == EXIT_SUCCESS);
+	CHECK(fputs("nuovo\n", resources.csv) >= 0);
+	CHECK(fclose(resources.csv) == 0);
+
+	FILE *check = fopen(path, "r");
+	CHECK(check != NULL);
+	char line[64] = {0};
+	CHECK(fgets(line, sizeof(line), check) != NULL);
+	CHECK(fclose(check) == 0);
+	CHECK(strcmp(line, "nuovo\n") == 0);
+	remove(path);
+}
+
 int main(void)
 {
 	test_cpu_limit_state();
@@ -819,6 +957,10 @@ int main(void)
 	test_telegram_shutdown_failure();
 	test_snmp_priv_protocols();
 	test_snmp_timeout();
+	test_non_negative_int();
+	test_cli_options();
+	test_required_options();
+	test_csv_overwrite();
 	puts("Tutti i test fusionmodule sono stati superati.");
 	return EXIT_SUCCESS;
 }

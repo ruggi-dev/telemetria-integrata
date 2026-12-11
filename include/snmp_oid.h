@@ -8,8 +8,8 @@ typedef enum {
     SNMP_OID_TO_NUMERIC
 } snmp_oid_format_t;
 
-/* Load the MIB files from mib_dir. Call once before snmp_oid_translate(). */
-int snmp_oid_init(const char *mib_dir);
+/* Load the MIB files from the ':'-separated mib_dirs, loading mib_modules ("ALL" or NULL for all). Call once before snmp_oid_translate(). */
+int snmp_oid_init(const char *mib_dirs, const char *mib_modules);
 
 /*
  * Translate an OID between numeric form and MIB symbolic form.

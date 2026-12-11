@@ -5,8 +5,16 @@
 
 #include "fusion_sensors.h"
 
-#define SNMP_TIMEOUT_MICROSECONDS 1000000L
-#define SNMP_SESSION_RETRIES 0
+/* Valori predefiniti per le richieste SNMP, usati quando non si passano opzioni. */
+
+/* Timeout di una singola richiesta SNMP, in secondi (deve essere > 0). */
+#define ECC_SNMP_DEFAULT_TIMEOUT_SECONDS 1U
+
+/* Numero di ritentativi per richiesta dopo il primo tentativo fallito (0 = nessun ritentativo). */
+#define ECC_SNMP_DEFAULT_RETRIES 0U
+
+/* Sottocartella di $HOME con i file MIB, usata quando non si passa -M. */
+#define ECC_DEFAULT_MIB_SUBDIR "MIB/ecc800"
 
 #define SNMP_METRIC_ERROR_SIZE 256
 #define SNMP_MAX_ACTIVE_ALARMS 128
@@ -32,14 +40,27 @@ typedef struct {
 	snmp_metric_t sensors[FUSION_SENSOR_COUNT];
 } fusion_module_metrics_t;
 
-int snmp_client_init(const char *ecc_host,
-		     const char *snmp_user,
-		     const char *snmp_sec_level,
-		     const char *snmp_auth_proto,
-		     const char *snmp_auth_pass,
-		     const char *snmp_priv_proto,
-		     const char *snmp_priv_pass,
-		     const char *mib_dir);
+/*
+ * Parametri della sessione SNMP v3. host, user, sec_level e mib_dirs sono obbligatori
+ * (NULL o vuoti fanno fallire snmp_client_init con EINVAL). timeout_seconds a 0 usa
+ * ECC_SNMP_DEFAULT_TIMEOUT_SECONDS; retries è valido anche a 0, quindi non viene sostituito.
+ */
+typedef struct {
+	const char *host;
+	const char *user;
+	const char *sec_level;
+	const char *auth_proto;
+	const char *auth_pass;
+	const char *priv_proto;
+	const char *priv_pass;
+	const char *mib_dirs;
+	const char *mib_modules;
+	const char *context_engine_id;
+	unsigned int timeout_seconds;
+	unsigned int retries;
+} snmp_config_t;
+
+int snmp_client_init(const snmp_config_t *config);
 
 /* Validation functions for SNMP v3 protocols. */
 int validate_snmp_auth_protocol(const char *proto);

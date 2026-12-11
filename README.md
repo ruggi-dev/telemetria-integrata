@@ -3,6 +3,11 @@
 Monitor integrato delle metriche CPU e I/O locali e dei sensori SNMP del
 FusionModule800 per Linux e WSL 2.
 
+## Problemi e modifiche da apportare
+
+Se il messaggio di rientro di un allarme non viene ricevuto allora lo scheduler 
+potrebbe rimanere in stato di allamre attivo, anche se finora ogni messaggio snmp è stato letto con successo
+
 ## Funzionalità
 
 - Campionamento periodico di CPU e traffico I/O del sistema locale.
@@ -69,11 +74,14 @@ Il daemon usa **SNMPv3**. Imposta nell'ambiente l'indirizzo della centralina
 e le credenziali corrispondenti alla configurazione ECC800, ad esempio:
 
 ```bash
+# SNMPv3 (parametri comuni)
+export SNMP_USER='utente-snmp'
+export SNMP_AUTH_PROTO='SHA256'
+export SNMP_PRIV_PROTO='AES-256'
+export SNMP_SEC_LEVEL='authPriv'
+
+# SNMPv3 ECC800
 export ECC_HOST='indirizzo-centralina'
-export ECC800_SNMP_USER='utente-snmp'
-export ECC800_SNMP_SEC_LEVEL='authPriv'
-export ECC800_SNMP_AUTH_PROTO='SHA-256'
-export ECC800_SNMP_PRIV_PROTO='AES-256'
 read -rs -p 'Password autenticazione SNMP: ' ECC800_SNMP_AUTH_PASS; printf '\n'
 read -rs -p 'Password cifratura SNMP: ' ECC800_SNMP_PRIV_PASS; printf '\n'
 export ECC800_SNMP_AUTH_PASS ECC800_SNMP_PRIV_PASS
@@ -86,10 +94,9 @@ centralina. Non inserire password reali nel sorgente, nel README o negli
 argomenti del comando.
 
 Il livello di sicurezza può essere `noAuthNoPriv`, `authNoPriv` o `authPriv`.
-L'interfaccia del daemon richiede attualmente **tutte** le variabili
-`ECC800_SNMP_*` mostrate sopra, anche quando il livello scelto non usa
-autenticazione o cifratura; in tal caso i relativi valori non vengono usati
-dalla sessione SNMP.
+Sono obbligatori host, utente e livello; protocollo e password di
+autenticazione servono solo con `authNoPriv` e `authPriv`, protocollo e
+password di cifratura solo con `authPriv`.
 
 I nomi di protocollo riconosciuti sono:
 
@@ -105,17 +112,51 @@ cifratura. Proteggi adeguatamente le variabili d'ambiente e usa una rete
 appropriata per i dati monitorati.
 
 Il processo rimane in primo piano e termina con `Ctrl+C` o `SIGTERM`.
-L'host è letto da `ECC_HOST`; `-H` ha la precedenza,
-`-M` seleziona la directory MIB (predefinita `$HOME/MIB`) e `-o`
-seleziona un **nuovo** file CSV. Un file CSV già esistente non viene
-sovrascritto. `-h` mostra l'aiuto. Sono disponibili anche:
 
-- `-i secondi`: intervallo nominale tra i campioni, intero positivo
-  (predefinito: 1).
-- `-d secondi`: durata della raccolta, intero positivo. Senza questa opzione
-  il programma continua fino a Ctrl+C o SIGTERM.
-- `-t`: avvia anche la dashboard Telegram associata al CSV generato. Senza
-  questa opzione la dashboard non viene avviata.
+### Opzioni
+
+```text
+fusionmodule-daemon [opzioni] [agente]
+```
+
+L'agente si indica come argomento posizionale oppure con `-H`
+(non entrambi); se manca si usa `ECC_HOST`. Sono accettati `host`,
+`host:porta` e `udp:host:porta`. Le opzioni SNMP usano le stesse lettere di
+`snmpget`/`snmpwalk` e hanno la precedenza sulle variabili d'ambiente.
+
+| Opzione           | Significato | Variabile equivalente |
+| --- | --- | --- |
+| `-H host`                  | agente SNMP | `ECC_HOST` |
+| `-u utente`                | utente SNMPv3 | `SNMP_USER` |
+| `-l livello`               | `noAuthNoPriv`, `authNoPriv`, `authPriv` | `SNMP_SEC_LEVEL` |
+| `-a protocollo`            | protocollo di autenticazione | `SNMP_AUTH_PROTO` |
+| `-A password`              | password di autenticazione (almeno 8 caratteri) | `ECC800_SNMP_AUTH_PASS` |
+| `-x protocollo`            | protocollo di cifratura | `SNMP_PRIV_PROTO` |
+| `-X password`              | password di cifratura (almeno 8 caratteri) | `ECC800_SNMP_PRIV_PASS` |
+| `-r numero`                | tentativi per richiesta (predefinito 0) | - |
+| `-T secondi`, `--timeout`  | timeout per richiesta (predefinito 1) | - |
+| `-E engineID`              | context engine ID in esadecimale | - |
+| `-m moduli`                | moduli MIB separati da `:` (predefinito `ALL`) | - |
+| `-M directory`             | directory MIB separate da `:` (predefinita `$HOME/MIB`) | - |
+| `-o file`                  | file CSV; se esiste viene **sovrascritto** | - |
+| `-i secondi`, `--interval` | intervallo tra i campioni, intero positivo (predefinito 1) | - |
+| `-d secondi`, `--duration` | durata della raccolta; senza, continua fino a Ctrl+C o SIGTERM | - |
+| `-t`, `--telegram`         | avvia anche la dashboard Telegram associata al CSV | - |
+| `--check`                  | verifica la connessione e la lettura dei sensori, poi esce | - |
+| `-V`, `--version`          | mostra la versione ed esce | - |
+| `-h`, `--help`             | mostra l'aiuto | - |
+
+Le password passate con `-A` e `-X` restano visibili in `ps` e nella
+cronologia della shell: per l'uso normale preferisci le variabili d'ambiente.
+
+`--check` controlla opzioni e protocolli, apre la sessione SNMP, legge una
+volta i sensori e stampa quanti sono stati letti e quali hanno dato errore.
+Non crea CSV, log, file eventi né dashboard Telegram. Esce con 0 se tutti i
+sensori sono stati letti, con 1 altrimenti:
+
+```bash
+./build/fusionmodule-daemon --check
+```
 
 Ad esempio, per raccogliere per un minuto con un campione ogni cinque secondi:
 

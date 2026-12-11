@@ -823,24 +823,28 @@ static oid *get_priv_proto_oid(const char *proto, size_t *oid_len)
  * - authPriv: con autenticazione e encryption
  * @return 0 se successo, -1 altrimenti.
  */
-int snmp_client_init(const char *host,
-		     const char *snmp_user,
-		     const char *snmp_sec_level,
-		     const char *snmp_auth_proto,
-		     const char *snmp_auth_pass,
-		     const char *snmp_priv_proto,
-		     const char *snmp_priv_pass,
-		     const char *mib_dir)
+int snmp_client_init(const snmp_config_t *config)
 {
+	const char *host = config->host;
+	const char *snmp_user = config->user;
+	const char *snmp_sec_level = config->sec_level;
+	const char *snmp_auth_proto = config->auth_proto;
+	const char *snmp_auth_pass = config->auth_pass;
+	const char *snmp_priv_proto = config->priv_proto;
+	const char *snmp_priv_pass = config->priv_pass;
+	const char *mib_dir = config->mib_dirs;
+	unsigned int timeout_seconds = config->timeout_seconds > 0 ? config->timeout_seconds : ECC_SNMP_DEFAULT_TIMEOUT_SECONDS;
+	unsigned int retries = config->retries;
+
 	if (host == NULL || snmp_user == NULL || snmp_sec_level == NULL ||
 	    mib_dir == NULL || host[0] == '\0' || snmp_user[0] == '\0' ||
-	    snmp_sec_level[0] == '\0' || mib_dir[0] == '\0') 
+	    snmp_sec_level[0] == '\0' || mib_dir[0] == '\0')
 		{
 		errno = EINVAL;
 		return -1;
 	}
-	
-	int mib_status = snmp_oid_init(mib_dir);
+
+	int mib_status = snmp_oid_init(mib_dir, config->mib_modules);
 	if (mib_status != 0) {
 		perror("Errore caricamento MIB");
 		return -1;
@@ -869,8 +873,8 @@ int snmp_client_init(const char *host,
 	snmp_sess_init(&session);
 	session.peername = (char *)host;
 	session.version = SNMP_VERSION_3;
-	session.timeout = SNMP_TIMEOUT_MICROSECONDS;
-	session.retries = SNMP_SESSION_RETRIES;
+	session.timeout = timeout_seconds * 1000000L;
+	session.retries = (int)retries;
 
 	/* Username (obbligatorio per SNMPv3) */
 	session.securityName = (char *)snmp_user;
@@ -888,7 +892,7 @@ int snmp_client_init(const char *host,
 
 		if (snmp_auth_proto == NULL || snmp_auth_pass == NULL ||
 		    snmp_auth_proto[0] == '\0' || snmp_auth_pass[0] == '\0') {
-			fprintf(stderr, "Per authNoPriv, sono richiesti ECC800_SNMP_AUTH_PROTO e ECC800_SNMP_AUTH_PASS.\n");
+			fprintf(stderr, "Per authNoPriv, sono richiesti SNMP_AUTH_PROTO e ECC800_SNMP_AUTH_PASS.\n");
 			snmp_shutdown(SNMP_APP_NAME);
 			return -1;
 		}
@@ -901,7 +905,7 @@ int snmp_client_init(const char *host,
 		    snmp_priv_proto == NULL || snmp_priv_pass == NULL ||
 		    snmp_auth_proto[0] == '\0' || snmp_auth_pass[0] == '\0' ||
 		    snmp_priv_proto[0] == '\0' || snmp_priv_pass[0] == '\0') {
-			fprintf(stderr, "Per authPriv, sono richiesti ECC800_SNMP_AUTH_PROTO, ECC800_SNMP_AUTH_PASS, ECC800_SNMP_PRIV_PROTO, ECC800_SNMP_PRIV_PASS.\n");
+			fprintf(stderr, "Per authPriv, sono richiesti SNMP_AUTH_PROTO, ECC800_SNMP_AUTH_PASS, SNMP_PRIV_PROTO, ECC800_SNMP_PRIV_PASS.\n");
 			snmp_shutdown(SNMP_APP_NAME);
 			return -1;
 		}
@@ -937,7 +941,7 @@ int snmp_client_init(const char *host,
 						  &session.securityAuthKeyLen);
 		if (auth_key_status != SNMPERR_SUCCESS)
 		{
-			fprintf(stderr, "Errore generazione chiave di autenticazione.\n");
+			fprintf(stderr, "Errore generazione chiave di autenticazione (verifica -A/ECC800_SNMP_AUTH_PASS: almeno 8 caratteri).\n");
 			snmp_shutdown(SNMP_APP_NAME);
 			return -1;
 		}
@@ -973,7 +977,25 @@ int snmp_client_init(const char *host,
 	}
 
 	/* Apertura della sessione */
+	u_char *context_engine_id = NULL;
+	size_t context_engine_id_len = 0;
+	size_t context_engine_id_offset = 0;
+	if (config->context_engine_id != NULL && config->context_engine_id[0] != '\0') {
+		int hex_status = snmp_hex_to_binary(&context_engine_id, &context_engine_id_len,
+						    &context_engine_id_offset, 1,
+						    config->context_engine_id);
+		if (hex_status != 1 || context_engine_id_offset == 0) {
+			fprintf(stderr, "Context engine ID (-E) non valido: atteso un valore esadecimale.\n");
+			free(context_engine_id);
+			snmp_shutdown(SNMP_APP_NAME);
+			return -1;
+		}
+		session.contextEngineID = context_engine_id;
+		session.contextEngineIDLen = context_engine_id_offset;
+	}
+
 	snmp_session = snmp_open(&session);
+	free(context_engine_id);
 	if (snmp_session == NULL) {
 		snmp_perror("Connessione SNMP v3");
 		snmp_shutdown(SNMP_APP_NAME);

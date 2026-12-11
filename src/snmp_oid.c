@@ -4,47 +4,82 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
 
 static int mib_initialized; // static flag per indicare se le MIB sono state inizializzate
 
-// Inizializza le MIB SNMP dal percorso specificato. Restituisce 0 se successo, altrimenti -1
-int snmp_oid_init(const char *mib_dir)
+// Inizializza le MIB SNMP dalle directory indicate (separate da ':') e carica i moduli
+// indicati in mib_modules ("ALL" o NULL per tutti). Restituisce 0 se successo, altrimenti -1
+int snmp_oid_init(const char *mib_dirs, const char *mib_modules)
 {
-    if (mib_dir == NULL || mib_dir[0] == '\0') {
+    if (mib_dirs == NULL || mib_dirs[0] == '\0') {
         errno = EINVAL;
         return -1;
     }
-
-    DIR *directory = opendir(mib_dir);
-    if (directory == NULL) {
-        return -1;
-    }
-    closedir(directory);
 
     if (mib_initialized) {
         errno = EALREADY;
         return -1;
     }
 
-    // imposta variabile d'ambiente MIBS su "ALL" per caricare tutte le MIB disponibili
-    int env_status = setenv("MIBS", "ALL", 1);// 1 sovrascrive, la variabile esiste solo nel codice corrente
+    // verifica che ogni directory esista prima di toccare lo stato di Net-SNMP
+    char *dirs_copy = strdup(mib_dirs);
+    if (dirs_copy == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    char *cursor = dirs_copy;
+    while (cursor != NULL) {
+        char *separator = strchr(cursor, ':');
+        if (separator != NULL) {
+            *separator = '\0';
+        }
+        if (cursor[0] == '\0') {
+            free(dirs_copy);
+            errno = EINVAL;
+            return -1;
+        }
+        DIR *directory = opendir(cursor);
+        if (directory == NULL) {
+            free(dirs_copy);
+            return -1;
+        }
+        closedir(directory);
+        cursor = separator != NULL ? separator + 1 : NULL;
+    }
+
+    // imposta la variabile MIBS con i moduli richiesti ("ALL" se non indicati)
+    const char *modules = (mib_modules == NULL || mib_modules[0] == '\0') ? "ALL" : mib_modules;
+    int env_status = setenv("MIBS", modules, 1);
     if (env_status != 0) {
+        free(dirs_copy);
         return -1;
     }
 
-    // inizializza le MIB di Net-SNMP
+    // inizializza le MIB di Net-SNMP e aggiunge ogni directory indicata
     netsnmp_init_mib();
-    // aggiunge il percorso delle MIB e restituisce il numero di directory MIB aggiunte
-    int mibdir_count = add_mibdir(mib_dir); 
-    if (mibdir_count < 0) {
-        errno = EIO;
-        return -1;
+    strcpy(dirs_copy, mib_dirs);
+    cursor = dirs_copy;
+    while (cursor != NULL) {
+        char *separator = strchr(cursor, ':');
+        if (separator != NULL) {
+            *separator = '\0';
+        }
+        int mibdir_count = add_mibdir(cursor);
+        if (mibdir_count < 0) {
+            free(dirs_copy);
+            errno = EIO;
+            return -1;
+        }
+        cursor = separator != NULL ? separator + 1 : NULL;
     }
+    free(dirs_copy);
+
     // legge tutte le MIB aggiunte e costruisce l'albero delle MIB
-    struct tree *mib_tree = read_all_mibs(); 
+    struct tree *mib_tree = read_all_mibs();
     if (mib_tree == NULL) {
         errno = ENOENT;
         return -1;

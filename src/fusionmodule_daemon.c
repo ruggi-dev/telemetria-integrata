@@ -22,6 +22,7 @@
 
 #define PATH_SIZE 4096
 #define ALARM_POLL_SECONDS 3
+#define FUSIONMODULE_MONITOR_VERSION "1.0.0"
 #define CSV_HEADER "\"timestamp\",\"origine\",\"metrica\",\"valore\",\"unita\",\"errore\"\n"
 
 typedef struct {
@@ -77,18 +78,29 @@ typedef struct {
 	const char *snmp_priv_proto;
 	const char *snmp_priv_pass;
 	const char *mib_dir;
+	const char *mib_modules;
+	const char *snmp_context_engine_id;
 	const char *csv_path;
 	unsigned int interval;
 	unsigned int duration;
+	unsigned int snmp_timeout_seconds;
+	unsigned int snmp_retries;
 	int enable_telegram_monitor;
+	int check_only;
 } program_options_t;
 
 typedef enum
 {
 	OPTIONS_OK,
 	OPTIONS_HELP_SHOWN,
+	OPTIONS_VERSION_SHOWN,
 	OPTIONS_INVALID
 } options_result_t;
+
+/* Valore fuori dall'intervallo dei caratteri, per le opzioni solo lunghe. */
+enum {
+	OPTION_CHECK = 256
+};
 
 static volatile sig_atomic_t stopping;
 
@@ -779,13 +791,36 @@ int metrics_get_sensor_value(const fusion_module_metrics_t *metrics,
     return -1;
 }
 
-int choose_cpu_state(monitor_t *monitor,
-                     const fusion_module_metrics_t *metrics,
-                     const char *timestamp)
+// Restituisce 1 se è attivo almeno un allarme di temperatura, 0 altrimenti.
+static int temperature_alarm_is_active(monitor_t *monitor)
+{
+	const alarm_tracker_t *tracker = &monitor->alarm_tracker;
+	const active_alarm_t *alarm = NULL;
+	const char *alarm_text = NULL;
+
+	for (size_t i = 0; i < tracker->count; i++)
+	{
+		alarm = &tracker->alarms[i];
+		alarm_text = alarm->text;
+
+		//printf("Testo allarme: %s\n", alarm->text);
+		// cerca "temperature" (needle) nel testo dell'allarme (haystack)
+		if (strstr(alarm_text, "temperature") != NULL)
+		{
+			daemon_log_write(monitor->log, "Allarme di temperatura attivo: %s", alarm_text);
+			return 1;
+		}
+
+	}
+	return 0;
+}
+
+static int choose_cpu_state (monitor_t *monitor,
+							const fusion_module_metrics_t *metrics,
+							const char *timestamp)
 {
 	const cpu_limit_thresholds_t thresholds = CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER;
-	int valid_state = monitor->cpu_state >= CPU_LIMIT_UNKNOWN &&
-			  monitor->cpu_state <= CPU_LIMIT_HIGH;
+	int valid_state = monitor->cpu_state >= CPU_LIMIT_UNKNOWN && monitor->cpu_state <= CPU_LIMIT_HIGH;
 	if (!valid_state)
 	{
 		return report_error(monitor->log, "Stato di limitazione CPU non valido.",
@@ -812,6 +847,8 @@ int choose_cpu_state(monitor_t *monitor,
 	{
 		monitor->cpu_state = CPU_LIMIT_NORMAL;
 	}
+
+	cpu_limit_state_t initial_state = monitor->cpu_state;
 
 	int cpu_state_has_changed = 1;
 	while (cpu_state_has_changed)
@@ -857,6 +894,31 @@ int choose_cpu_state(monitor_t *monitor,
 		}
 		cpu_state_has_changed = monitor->cpu_state != previous_state;
 	}
+
+	/*
+		LOGICA DELL'OVERRIDE ALLARMI
+		Durante un allarme:
+		Se lo stato era gia alto prima che la temperatura venisse valutata ma la temperatura
+		fa scendere lo stato sotto a alto allora mantieni alto
+	    Se la temperatura è alta, mantieni lo stato CPU alto anche se c'è l'allarme
+
+		L'allarme impone che lo stato sia almeno medio
+	*/
+
+	int temperature_alarm_active = temperature_alarm_is_active(monitor);
+	if (temperature_alarm_active)
+	{
+		if (initial_state == CPU_LIMIT_HIGH || // prima di valutare la temperatura
+			monitor->cpu_state == CPU_LIMIT_HIGH) // dopo aver valutato la temperatura
+		{
+			monitor->cpu_state = CPU_LIMIT_HIGH;
+		}
+		else
+		{
+			monitor->cpu_state = CPU_LIMIT_MEDIUM;
+		}
+	}
+
 	return EXIT_SUCCESS;
 }
 
@@ -1172,21 +1234,85 @@ static int build_default_csv_path(const daemon_log_t *log, char *csv_path, size_
  */
 static void print_usage(const char *program)
 {
-	printf("Uso: %s [-H host] [-M directory_mib] [-o nuovo_file_csv]\n"
-	       "       [-i intervallo_secondi] [-d durata_secondi] [-t] [-h]\n"
+	printf("Uso: %s [opzioni] [agente]\n"
 	       "\n"
-	       "Host: -H oppure ECC_HOST;\n"
-	       "SNMP v3 (variabili d'ambiente obbligatorie):\n"
-	       "  ECC800_SNMP_USER         Username per autenticazione SNMP v3\n"
-	       "  ECC800_SNMP_SEC_LEVEL    Livello di sicurezza (noAuthNoPriv, authNoPriv, authPriv)\n"
-	       "  ECC800_SNMP_AUTH_PROTO   Protocollo autenticazione (MD5, SHA, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512)\n"
-	       "  ECC800_SNMP_AUTH_PASS    Password di autenticazione\n"
-	       "  ECC800_SNMP_PRIV_PROTO   Protocollo encryption (DES, AES, AES-128, AES-192, AES-256)\n"
-	       "  ECC800_SNMP_PRIV_PASS    Password di encryption\n"
+	       "Agente: argomento posizionale oppure -H; se assente si usa ECC_HOST.\n"
 	       "\n"
-	       "Intervallo predefinito: 1 secondo; durata predefinita: illimitata.\n"
-	       "Flag -t: abilita il monitor Telegram (esegue in parallelo).\n"
+	       "Opzioni generali:\n"
+	       "  -i, --interval secondi   intervallo nominale tra i campioni (predefinito 1)\n"
+	       "  -d, --duration secondi   durata della raccolta (predefinita: fino a Ctrl+C o SIGTERM)\n"
+	       "  -o file                  file CSV; se esiste viene sovrascritto (predefinito: derivato dal log)\n"
+	       "  -t, --telegram           avvia anche il monitor Telegram\n"
+	       "      --check              verifica connessione SNMP e sensori, poi esce senza creare file\n"
+	       "  -V, --version            mostra la versione ed esce\n"
+	       "  -h, --help               mostra questo aiuto\n"
+	       "\n"
+	       "Opzioni SNMP v3 (ogni flag ha una variabile d'ambiente equivalente):\n"
+	       "  -H host                  agente SNMP, anche host:porta o udp:host:porta (ECC_HOST)\n"
+	       "  -u utente                utente SNMP (SNMP_USER)\n"
+	       "  -l livello               noAuthNoPriv, authNoPriv, authPriv (SNMP_SEC_LEVEL)\n"
+	       "  -a protocollo            MD5, SHA, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512 (SNMP_AUTH_PROTO)\n"
+	       "  -A password              password di autenticazione, almeno 8 caratteri (ECC800_SNMP_AUTH_PASS)\n"
+	       "  -x protocollo            DES, AES, AES-128, AES-192, AES-256 (SNMP_PRIV_PROTO)\n"
+	       "  -X password              password di cifratura, almeno 8 caratteri (ECC800_SNMP_PRIV_PASS)\n"
+	       "  -r numero                tentativi per richiesta (predefinito 0)\n"
+	       "  -T secondi               timeout per richiesta (predefinito 1)\n"
+	       "  -E engineID              context engine ID in esadecimale\n"
+	       "  -m moduli                moduli MIB da caricare, separati da ':' (predefinito ALL)\n"
+	       "  -M directory             directory MIB, separate da ':' (predefinita $HOME/MIB)\n"
+	       "\n"
+	       "I flag hanno la precedenza sulle variabili d'ambiente.\n"
+	       "Le password passate con -A e -X sono visibili in ps e nella cronologia della shell:\n"
+	       "preferire le variabili d'ambiente.\n"
 	       "Terminare con Ctrl+C o SIGTERM.\n", program);
+}
+
+static int is_empty(const char *text)
+{
+	return text == NULL || text[0] == '\0';
+}
+
+/**
+ * Verifica i protocolli di autenticazione e cifratura richiesti dal livello scelto.
+ * @return 0 se sono validi, -1 dopo aver stampato l'errore su stderr.
+ */
+static int validate_snmp_protocols(const program_options_t *options)
+{
+	if (strcmp(options->snmp_sec_level, "noAuthNoPriv") != 0 &&
+	    validate_snmp_auth_protocol(options->snmp_auth_proto) != 0)
+	{
+		fprintf(stderr, "Protocollo di autenticazione non valido: %s (-a)\n",
+			options->snmp_auth_proto);
+		return -1;
+	}
+	if (strcmp(options->snmp_sec_level, "authPriv") == 0 &&
+	    validate_snmp_priv_protocol(options->snmp_priv_proto) != 0)
+	{
+		fprintf(stderr, "Protocollo di cifratura non valido: %s (-x)\n",
+			options->snmp_priv_proto);
+		return -1;
+	}
+	return 0;
+}
+
+/** Costruisce i parametri della sessione SNMP a partire dalle opzioni. */
+static snmp_config_t snmp_config_from_options(const program_options_t *options)
+{
+	snmp_config_t config = {
+		.host = options->ecc_host,
+		.user = options->snmp_user,
+		.sec_level = options->snmp_sec_level,
+		.auth_proto = options->snmp_auth_proto,
+		.auth_pass = options->snmp_auth_pass,
+		.priv_proto = options->snmp_priv_proto,
+		.priv_pass = options->snmp_priv_pass,
+		.mib_dirs = options->mib_dir,
+		.mib_modules = options->mib_modules,
+		.context_engine_id = options->snmp_context_engine_id,
+		.timeout_seconds = options->snmp_timeout_seconds,
+		.retries = options->snmp_retries,
+	};
+	return config;
 }
 
 /**
@@ -1212,12 +1338,12 @@ static const char *select_csv_path(const program_options_t *options,
 }
 
 /**
- * Crea il file CSV; fallisce se esiste gia.
+ * Crea il file CSV, sovrascrivendo quello esistente.
  * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver stampato l'errore.
  */
 static int open_csv_file(daemon_resources_t *resources, const char *csv_path)
 {
-	resources->csv = fopen(csv_path, "wx");
+	resources->csv = fopen(csv_path, "w");
 	if (resources->csv == NULL) {
 		perror(csv_path);
 		return EXIT_FAILURE;
@@ -1261,37 +1387,16 @@ static int log_startup(daemon_log_t *log, const char *ecc_host, const char *csv_
 static int start_snmp_session(daemon_resources_t *resources,
 			      const program_options_t *options)
 {
-	// se il livello di sicurezza non è noAuthNoPriv (quindi richiede autenticazione)
-	if (strcmp(options->snmp_sec_level, "noAuthNoPriv") != 0) 
+	if (validate_snmp_protocols(options) != 0)
 	{
-		// valida il protocollo di autenticazione
-		int auth_valid = validate_snmp_auth_protocol(options->snmp_auth_proto);
-		if (auth_valid != 0)
-		{
-			return report_error(resources->log, NULL,
-					    "ERRORE: protocollo di autenticazione SNMP v3 non valido");
-		}
+		return report_error(resources->log, NULL,
+				    "ERRORE: protocollo SNMP v3 non valido");
 	}
 
-	// se il livello di sicurezza è authPriv (quindi richiede crittografia)
-	if (strcmp(options->snmp_sec_level, "authPriv") == 0) 
+	snmp_config_t config = snmp_config_from_options(options);
+	int snmp_status = snmp_client_init(&config);
+	if (snmp_status != 0)
 	{
-		int priv_valid = validate_snmp_priv_protocol(options->snmp_priv_proto);
-		if (priv_valid != 0) {
-			return report_error(resources->log, NULL,
-					    "ERRORE: protocollo di encryption SNMP v3 non valido");
-		}
-	}
-
-	int snmp_status = snmp_client_init(options->ecc_host,
-					   options->snmp_user,
-					   options->snmp_sec_level,
-					   options->snmp_auth_proto,
-					   options->snmp_auth_pass,
-					   options->snmp_priv_proto,
-					   options->snmp_priv_pass,
-					   options->mib_dir);
-	if (snmp_status != 0) {
 		return report_error(resources->log, NULL,
 				    "ERRORE: inizializzazione SNMP fallita (vedi stderr)");
 	}
@@ -1315,12 +1420,12 @@ static int select_events_path(daemon_log_t *log, const char *csv_path,
 }
 
 /**
- * Crea il log eventi allarmi; fallisce se esiste gia.
+ * Crea il log eventi allarmi, sovrascrivendo quello esistente come il CSV.
  * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
  */
 static int open_events_file(daemon_resources_t *resources, const char *events_path)
 {
-	resources->events = fopen(events_path, "wx");
+	resources->events = fopen(events_path, "w");
 	if (resources->events == NULL) {
 		perror(events_path);
 		return report_error(resources->log, NULL,
@@ -1590,15 +1695,12 @@ static int stop_telegram_monitor(daemon_resources_t *resources, int exit_status)
 	}
 	resources->telegram_control_fd = -1;
 
-	struct timespec start, now;
-	int have_clock = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
-	if (!have_clock)
-	{
-		perror("Orologio arresto monitor Telegram");
-	}
+	/* Attesa con conteggio dei passi da 50 ms: non dipende dall'orologio. */
+	const unsigned int max_polls = (unsigned int)TELEGRAM_SHUTDOWN_WAIT_SECONDS * 20U;
+	unsigned int polls = 0;
 	int child_status = 0;
 	pid_t waited = 0;
-	while (have_clock && waited == 0)
+	while (waited == 0)
 	{
 		waited = waitpid(resources->telegram_monitor_pid, &child_status, WNOHANG);
 		if (waited < 0 && errno == EINTR)
@@ -1610,19 +1712,12 @@ static int stop_telegram_monitor(daemon_resources_t *resources, int exit_status)
 		{
 			break;
 		}
-		int clock_status = clock_gettime(CLOCK_MONOTONIC, &now);
-		if (clock_status != 0)
-		{
-			perror("Orologio arresto monitor Telegram");
-			have_clock = 0;
-			break;
-		}
-		double elapsed_seconds = seconds_between(&start, &now);
-		if (elapsed_seconds >= TELEGRAM_SHUTDOWN_WAIT_SECONDS)
+		if (polls >= max_polls)
 		{
 			fprintf(stderr, "Tempo di arresto del monitor Telegram scaduto.\n");
 			break;
 		}
+		polls++;
 		struct timespec pause = {.tv_nsec = 50000000};
 		int sleep_status = nanosleep(&pause, NULL);
 		if (sleep_status != 0 && errno != EINTR)
@@ -1672,41 +1767,101 @@ static int finish_program(daemon_resources_t *resources, int exit_status)
 }
 
 // Funzione per analizzare le opzioni della riga di comando, ritorna un valore di tipo options_result_t
-static options_result_t parse_options(int argc, char **argv, program_options_t *options)
+static options_result_t parse_options(int argc,
+				      char **argv,
+				      program_options_t *options)
 {
-	const char *option_string = "H:M:o:c:i:d:th";
-	int option = getopt(argc, argv, option_string);
+	static const struct option long_options[] = {
+		{"interval", required_argument, NULL, 'i'},
+		{"duration", required_argument, NULL, 'd'},
+		{"timeout", required_argument, NULL, 'T'},
+		{"telegram", no_argument, NULL, 't'},
+		{"check", no_argument, NULL, OPTION_CHECK},
+		{"version", no_argument, NULL, 'V'},
+		{"help", no_argument, NULL, 'h'},
+		{NULL, 0, NULL, 0}
+	};
+	const char *option_string = "H:M:m:o:i:d:u:l:a:A:x:X:r:T:E:thV";
+	int host_from_flag = 0;
+	int option;
 
-	while (option != -1) {
-		switch (option) {
+	// optind = 0 riinizializza getopt, utile quando la funzione viene chiamata piu volte
+	optind = 0;
+	while ((option = getopt_long(argc, argv, option_string, long_options, NULL)) != -1)
+	{
+		switch (option)
+		{
 		case 'H':
 			options->ecc_host = optarg;
+			host_from_flag = 1;
 			break;
 		case 'M':
 			options->mib_dir = optarg;
 			break;
+		case 'm':
+			options->mib_modules = optarg;
+			break;
 		case 'o':
 			options->csv_path = optarg;
 			break;
+		case 'u':
+			options->snmp_user = optarg;
+			break;
+		case 'l':
+			options->snmp_sec_level = optarg;
+			break;
+		case 'a':
+			options->snmp_auth_proto = optarg;
+			break;
+		case 'A':
+			options->snmp_auth_pass = optarg;
+			break;
+		case 'x':
+			options->snmp_priv_proto = optarg;
+			break;
+		case 'X':
+			options->snmp_priv_pass = optarg;
+			break;
+		case 'E':
+			options->snmp_context_engine_id = optarg;
+			break;
 		case 'i':
-			int interval_status = parse_positive_seconds(optarg, UINT_MAX,
-								     &options->interval);
-			if (interval_status != 0) {
+			if (parse_positive_seconds(optarg, UINT_MAX, &options->interval) != 0)
+			{
 				fprintf(stderr, "Intervallo non valido: %s\n", optarg);
 				return OPTIONS_INVALID;
 			}
 			break;
 		case 'd':
-			int duration_status = parse_positive_seconds(optarg, UINT_MAX,
-								     &options->duration);
-			if (duration_status != 0) {
+			if (parse_positive_seconds(optarg, UINT_MAX, &options->duration) != 0)
+			{
 				fprintf(stderr, "Durata non valida: %s\n", optarg);
+				return OPTIONS_INVALID;
+			}
+			break;
+		case 'T':
+			if (parse_positive_seconds(optarg, UINT_MAX, &options->snmp_timeout_seconds) != 0)
+			{
+				fprintf(stderr, "Timeout non valido: %s\n", optarg);
+				return OPTIONS_INVALID;
+			}
+			break;
+		case 'r':
+			if (parse_non_negative_int(optarg, UINT_MAX, &options->snmp_retries) != 0)
+			{
+				fprintf(stderr, "Numero di tentativi non valido: %s\n", optarg);
 				return OPTIONS_INVALID;
 			}
 			break;
 		case 't':
 			options->enable_telegram_monitor = 1;
 			break;
+		case OPTION_CHECK:
+			options->check_only = 1;
+			break;
+		case 'V':
+			printf("fusionmodule-daemon %s\n", FUSIONMODULE_MONITOR_VERSION);
+			return OPTIONS_VERSION_SHOWN;
 		case 'h':
 			print_usage(argv[0]);
 			return OPTIONS_HELP_SHOWN;
@@ -1714,12 +1869,21 @@ static options_result_t parse_options(int argc, char **argv, program_options_t *
 			print_usage(argv[0]);
 			return OPTIONS_INVALID;
 		}
-		option = getopt(argc, argv, option_string);
 	}
 
-	if (optind != argc) {
-		fprintf(stderr, "Argomenti non validi.\n");
-		return OPTIONS_INVALID;
+	if (optind < argc)
+	{
+		if (argc - optind > 1)
+		{
+			fprintf(stderr, "Troppi argomenti: indicare un solo agente.\n");
+			return OPTIONS_INVALID;
+		}
+		if (host_from_flag)
+		{
+			fprintf(stderr, "Agente indicato sia con -H sia come argomento.\n");
+			return OPTIONS_INVALID;
+		}
+		options->ecc_host = argv[optind];
 	}
 	return OPTIONS_OK;
 }
@@ -1730,32 +1894,53 @@ static options_result_t parse_options(int argc, char **argv, program_options_t *
  */
 static int check_required_options(const program_options_t *options)
 {
-	if (options->ecc_host == NULL || options->ecc_host[0] == '\0') {
-		fprintf(stderr, "Imposta l'host con -H o nella variabile ECC_HOST.\n");
+	if (is_empty(options->ecc_host))
+	{
+		fprintf(stderr, "Imposta l'host come argomento, con -H o con ECC_HOST.\n");
 		return -1;
 	}
-	if (options->snmp_user == NULL || options->snmp_user[0] == '\0') {
-		fprintf(stderr, "Imposta l'username SNMP con la variabile ECC800_SNMP_USER.\n");
+	if (is_empty(options->snmp_user))
+	{
+		fprintf(stderr, "Imposta l'utente SNMP con -u o con SNMP_USER.\n");
 		return -1;
 	}
-	if (options->snmp_sec_level == NULL || options->snmp_sec_level[0] == '\0') {
-		fprintf(stderr, "Imposta il livello di sicurezza SNMP con ECC800_SNMP_SEC_LEVEL.\n");
+	if (is_empty(options->snmp_sec_level))
+	{
+		fprintf(stderr, "Imposta il livello di sicurezza con -l o con SNMP_SEC_LEVEL.\n");
 		return -1;
 	}
-	if (options->snmp_auth_proto == NULL || options->snmp_auth_proto[0] == '\0') {
-		fprintf(stderr, "Imposta il protocollo di autenticazione SNMP con ECC800_SNMP_AUTH_PROTO.\n");
+
+	const char *level = options->snmp_sec_level;
+	int level_known = strcmp(level, "noAuthNoPriv") == 0 ||
+			  strcmp(level, "authNoPriv") == 0 ||
+			  strcmp(level, "authPriv") == 0;
+	if (!level_known)
+	{
+		fprintf(stderr, "Livello di sicurezza non valido: %s (valori: noAuthNoPriv, authNoPriv, authPriv)\n",
+			level);
 		return -1;
 	}
-	if (options->snmp_auth_pass == NULL || options->snmp_auth_pass[0] == '\0') {
-		fprintf(stderr, "Imposta la password di autenticazione SNMP con ECC800_SNMP_AUTH_PASS.\n");
+
+	int needs_auth = strcmp(level, "noAuthNoPriv") != 0;
+	int needs_priv = strcmp(level, "authPriv") == 0;
+	if (needs_auth && is_empty(options->snmp_auth_proto))
+	{
+		fprintf(stderr, "Imposta il protocollo di autenticazione con -a o con SNMP_AUTH_PROTO.\n");
 		return -1;
 	}
-	if (options->snmp_priv_proto == NULL || options->snmp_priv_proto[0] == '\0') {
-		fprintf(stderr, "Imposta il protocollo di encryption SNMP con ECC800_SNMP_PRIV_PROTO.\n");
+	if (needs_auth && is_empty(options->snmp_auth_pass))
+	{
+		fprintf(stderr, "Imposta la password di autenticazione con -A o con ECC800_SNMP_AUTH_PASS.\n");
 		return -1;
 	}
-	if (options->snmp_priv_pass == NULL || options->snmp_priv_pass[0] == '\0') {
-		fprintf(stderr, "Imposta la password di encryption SNMP con ECC800_SNMP_PRIV_PASS.\n");
+	if (needs_priv && is_empty(options->snmp_priv_proto))
+	{
+		fprintf(stderr, "Imposta il protocollo di cifratura con -x o con SNMP_PRIV_PROTO.\n");
+		return -1;
+	}
+	if (needs_priv && is_empty(options->snmp_priv_pass))
+	{
+		fprintf(stderr, "Imposta la password di cifratura con -X o con ECC800_SNMP_PRIV_PASS.\n");
 		return -1;
 	}
 	return 0;
@@ -1778,13 +1963,55 @@ static int resolve_mib_dir(program_options_t *options, char *mib_path, size_t si
 		return -1;
 	}
 
-	int written = snprintf(mib_path, size, "%s/MIB", home);
+	int written = snprintf(mib_path, size, "%s/%s", home, ECC_DEFAULT_MIB_SUBDIR);
 	if (written < 0 || (size_t)written >= size) {
 		fprintf(stderr, "Percorso MIB troppo lungo.\n");
 		return -1;
 	}
 	options->mib_dir = mib_path;
 	return 0;
+}
+
+/**
+ * Modalita --check: verifica la sessione SNMP e la lettura dei sensori, senza
+ * creare CSV, log, file eventi o monitor Telegram.
+ * @return EXIT_SUCCESS se tutti i sensori sono stati letti, EXIT_FAILURE altrimenti.
+ */
+static int run_check(const program_options_t *options)
+{
+	if (validate_snmp_protocols(options) != 0)
+	{
+		return EXIT_FAILURE;
+	}
+
+	snmp_config_t config = snmp_config_from_options(options);
+	if (snmp_client_init(&config) != 0)
+	{
+		fprintf(stderr, "Connessione SNMP fallita: verificare host, credenziali e MIB.\n");
+		return EXIT_FAILURE;
+	}
+
+	fusion_module_metrics_t metrics;
+	int read_status = snmp_client_read_metrics(&metrics);
+	size_t readable = 0;
+	size_t failed = 0;
+	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++)
+	{
+		if (metrics.sensors[i].error[0] == '\0')
+		{
+			readable++;
+		}
+		else
+		{
+			failed++;
+			printf("Sensore %s: %s\n", metrics.sensors[i].oid, metrics.sensors[i].error);
+		}
+	}
+	snmp_client_close();
+
+	printf("Controllo SNMP: %zu sensori letti, %zu con errore.\n", readable, failed);
+	int all_readable = read_status == 0 && failed == 0;
+	return all_readable ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 /**
@@ -1797,19 +2024,24 @@ int main(int argc, char **argv)
 {
 	program_options_t options = {
 		.ecc_host = getenv("ECC_HOST"),
-		.snmp_user = getenv("ECC800_SNMP_USER"),
-		.snmp_sec_level = getenv("ECC800_SNMP_SEC_LEVEL"),
-		.snmp_auth_proto = getenv("ECC800_SNMP_AUTH_PROTO"),
+		.snmp_user = getenv("SNMP_USER"),
+		.snmp_sec_level = getenv("SNMP_SEC_LEVEL"),
+		.snmp_auth_proto = getenv("SNMP_AUTH_PROTO"),
 		.snmp_auth_pass = getenv("ECC800_SNMP_AUTH_PASS"),
-		.snmp_priv_proto = getenv("ECC800_SNMP_PRIV_PROTO"),
+		.snmp_priv_proto = getenv("SNMP_PRIV_PROTO"),
 		.snmp_priv_pass = getenv("ECC800_SNMP_PRIV_PASS"),
+		.snmp_timeout_seconds = ECC_SNMP_DEFAULT_TIMEOUT_SECONDS,
+		.snmp_retries = ECC_SNMP_DEFAULT_RETRIES,
 		.interval = 1,
 		.duration = 0,
 		.enable_telegram_monitor = 0,
+		.check_only = 0,
 	};
 
+	printf("pid:%d \n", getpid());
+
 	options_result_t parsed = parse_options(argc, argv, &options);
-	if (parsed == OPTIONS_HELP_SHOWN) {
+	if (parsed == OPTIONS_HELP_SHOWN || parsed == OPTIONS_VERSION_SHOWN) {
 		return EXIT_SUCCESS;
 	}
 	if (parsed == OPTIONS_INVALID) {
@@ -1825,6 +2057,10 @@ int main(int argc, char **argv)
 	int mib_status = resolve_mib_dir(&options, mib_path, sizeof(mib_path));
 	if (mib_status != 0) {
 		return EXIT_FAILURE;
+	}
+
+	if (options.check_only) {
+		return run_check(&options);
 	}
 
 	int handlers_status = install_stop_handlers();
