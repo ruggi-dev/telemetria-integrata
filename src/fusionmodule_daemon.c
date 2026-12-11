@@ -1,4 +1,6 @@
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
 #include <math.h>
@@ -37,7 +39,12 @@ typedef struct {
 	size_t count;
 	struct timespec last_poll;
 	int polled_once;
+	/* Letture allarmi fallite di seguito; oltre ALARM_STALE_POLLS l'elenco non e affidabile. */
+	unsigned int failed_polls;
 } alarm_tracker_t;
+
+/* Letture allarmi fallite consecutive dopo le quali l'elenco e considerato scaduto. */
+#define ALARM_STALE_POLLS 3
 
 /* Tutto lo stato necessario al ciclo di campionamento. */
 typedef struct {
@@ -57,7 +64,16 @@ typedef struct {
 	alarm_tracker_t alarm_tracker;
 
 	cpu_limit_state_t cpu_state;
+
+	/* Campioni consecutivi saltati per errori locali; azzerato a ogni campione valido. */
+	unsigned int consecutive_failures;
+
+	/* Ultimo esito di temperature_alarm_is_active, per loggare solo i cambi. */
+	int temperature_alarm_reported;
 } monitor_t;
+
+/* Numero di campioni saltati di seguito oltre il quale il daemon si arresta. */
+#define MAX_CONSECUTIVE_SAMPLE_FAILURES 10
 
 /* Risorse aperte durante l'avvio, da chiudere in ordine inverso. */
 typedef struct {
@@ -420,8 +436,8 @@ static int write_alarm_event(FILE *file, const char *timestamp, const char *even
 
 /**
  * Aggiunge al CSV la riga di un evento allarme.
- * Per NUOVO il timestamp e l'ora di inizio dell'ECC800; per RIENTRATO e l'ora
- * in cui il daemon ha rilevato il rientro.
+ * Il timestamp e sempre l'ora in cui il daemon ha rilevato l'evento; l'ora di
+ * inizio comunicata dall'ECC800 resta nella descrizione.
  * @return 0 se la scrittura riesce, -1 in caso di errore.
  */
 static int write_alarm_history_row(FILE *csv, const char *timestamp,
@@ -437,20 +453,23 @@ static int write_alarm_history_row(FILE *csv, const char *timestamp,
 		return -1;
 	}
 
-	int is_new = strcmp(event, "NUOVO") == 0;
-	const char *event_timestamp = is_new ? alarm_start_text(alarm) : timestamp;
-	return write_csv_row(csv, event_timestamp, "alarm", event, description, "", "");
+	/* Ora del rilevamento, per mantenere il CSV in ordine cronologico. */
+	return write_csv_row(csv, timestamp, "alarm", event, description, "", "");
 }
 
 /**
- * Cerca un allarme per indice.
+ * Cerca lo stesso allarme: indice, testo e ora di inizio devono coincidere,
+ * cosi un indice riutilizzato da un altro allarme viene visto come cambio.
  * @return Posizione nell'array, oppure -1 se non presente.
  */
 static int find_alarm_index(const active_alarm_t *alarms, size_t count,
-			    unsigned long index)
+			    const active_alarm_t *wanted)
 {
 	for (size_t i = 0; i < count; i++) {
-		if (alarms[i].index == index) {
+		int same = alarms[i].index == wanted->index &&
+			strcmp(alarms[i].text, wanted->text) == 0 &&
+			strcmp(alarms[i].time, wanted->time) == 0;
+		if (same) {
 			return (int)i;
 		}
 	}
@@ -499,7 +518,7 @@ static int record_alarm_changes(FILE *csv, FILE *events, daemon_log_t *log,
 {
 	for (size_t i = 0; i < current_count; i++) {
 		int was_active = find_alarm_index(previous, previous_count,
-						  current[i].index) >= 0;
+						  &current[i]) >= 0;
 		if (was_active) {
 			continue;
 		}
@@ -512,7 +531,7 @@ static int record_alarm_changes(FILE *csv, FILE *events, daemon_log_t *log,
 
 	for (size_t i = 0; i < previous_count; i++) {
 		int still_active = find_alarm_index(current, current_count,
-						    previous[i].index) >= 0;
+						    &previous[i]) >= 0;
 		if (still_active) {
 			continue;
 		}
@@ -573,14 +592,26 @@ static int update_alarms_if_due(monitor_t *monitor, const char *timestamp,
 		int record_status = record_alarm_changes(
 			monitor->csv, monitor->events, monitor->log, timestamp,
 			tracker->alarms, tracker->count, updated, updated_count);
+		/* Il tracker si aggiorna comunque: un errore a meta non deve far
+		 * riscrivere gli stessi eventi al ciclo successivo. */
+		memcpy(tracker->alarms, updated, updated_count * sizeof(updated[0]));
+		tracker->count = updated_count;
 		if (record_status != 0) {
 			return report_error(monitor->log,
 					    "Errore scrittura log eventi allarme.",
 					    "ERRORE: scrittura log eventi allarme");
 		}
-		memcpy(tracker->alarms, updated, updated_count * sizeof(updated[0]));
-		tracker->count = updated_count;
+		if (tracker->failed_polls >= ALARM_STALE_POLLS) {
+			daemon_log_write(monitor->log, "Lettura allarmi ripristinata.");
+		}
+		tracker->failed_polls = 0;
 	} else {
+		tracker->failed_polls++;
+		if (tracker->failed_polls == ALARM_STALE_POLLS) {
+			daemon_log_write(monitor->log,
+					 "Elenco allarmi scaduto dopo %u letture fallite: "
+					 "ignorato per il throttling CPU.", tracker->failed_polls);
+		}
 		int log_status = daemon_log_write(monitor->log, "ERRORE SNMP allarmi: %s",
 						  alarm_error);
 		if (log_status != 0) {
@@ -682,11 +713,16 @@ int wait_status;
  * @param deadline Scadenza da aggiornare sull'orologio monotono.
  * @param interval Intervallo nominale tra i campioni in secondi.
  * @param now Istante al termine del ciclo.
+ * @param skipped Se non NULL, riceve il numero di scadenze saltate.
  * @return 0 se la scadenza e valida, -1 in caso di overflow.
  */
 static int advance_deadline(struct timespec *deadline, unsigned int interval,
-			    const struct timespec *now)
+			    const struct timespec *now, unsigned long *skipped)
 {
+	unsigned long skipped_count = 0;
+	if (skipped != NULL) {
+		*skipped = 0;
+	}
 	int overflow = __builtin_add_overflow(deadline->tv_sec, interval,
 					      &deadline->tv_sec);
 	if (overflow) {
@@ -700,7 +736,11 @@ static int advance_deadline(struct timespec *deadline, unsigned int interval,
 		if (overflow) {
 			return -1;
 		}
+		skipped_count++;
 		delay = seconds_between(deadline, now);
+	}
+	if (skipped != NULL) {
+		*skipped = skipped_count;
 	}
 	return 0;
 }
@@ -791,28 +831,53 @@ int metrics_get_sensor_value(const fusion_module_metrics_t *metrics,
     return -1;
 }
 
-// Restituisce 1 se è attivo almeno un allarme di temperatura, 0 altrimenti.
+/** Vero se needle compare in haystack senza distinguere maiuscole e minuscole. */
+static int contains_ignore_case(const char *haystack, const char *needle)
+{
+	size_t needle_length = strlen(needle);
+	for (const char *start = haystack; *start != '\0'; start++) {
+		size_t i = 0;
+		while (i < needle_length && start[i] != '\0' &&
+		       tolower((unsigned char)start[i]) == tolower((unsigned char)needle[i])) {
+			i++;
+		}
+		if (i == needle_length) {
+			return 1;
+		}
+	}
+	return needle_length == 0;
+}
+
+/**
+ * Restituisce 1 se e attivo almeno un allarme di temperatura, 0 altrimenti.
+ * Un elenco scaduto (troppe letture fallite) non attiva il throttling: resta
+ * valida la sola regolazione sulla temperatura del sensore.
+ * Il log viene scritto solo quando l'esito cambia.
+ */
 static int temperature_alarm_is_active(monitor_t *monitor)
 {
 	const alarm_tracker_t *tracker = &monitor->alarm_tracker;
-	const active_alarm_t *alarm = NULL;
-	const char *alarm_text = NULL;
+	const char *found_text = NULL;
 
-	for (size_t i = 0; i < tracker->count; i++)
-	{
-		alarm = &tracker->alarms[i];
-		alarm_text = alarm->text;
-
-		//printf("Testo allarme: %s\n", alarm->text);
-		// cerca "temperature" (needle) nel testo dell'allarme (haystack)
-		if (strstr(alarm_text, "temperature") != NULL)
-		{
-			daemon_log_write(monitor->log, "Allarme di temperatura attivo: %s", alarm_text);
-			return 1;
+	if (tracker->failed_polls < ALARM_STALE_POLLS) {
+		for (size_t i = 0; i < tracker->count; i++) {
+			if (contains_ignore_case(tracker->alarms[i].text, "temperature")) {
+				found_text = tracker->alarms[i].text;
+				break;
+			}
 		}
-
 	}
-	return 0;
+
+	int active = found_text != NULL;
+	if (active != monitor->temperature_alarm_reported) {
+		if (active) {
+			daemon_log_write(monitor->log, "Allarme di temperatura attivo: %s", found_text);
+		} else {
+			daemon_log_write(monitor->log, "Nessun allarme di temperatura attivo.");
+		}
+		monitor->temperature_alarm_reported = active;
+	}
+	return active;
 }
 
 static int choose_cpu_state (monitor_t *monitor,
@@ -982,6 +1047,28 @@ static int update_cpu_state(monitor_t *monitor, const fusion_module_metrics_t *m
 }
 
 /**
+ * Registra un campione saltato per errore locale. Il daemon continua finche i
+ * salti consecutivi non raggiungono MAX_CONSECUTIVE_SAMPLE_FAILURES.
+ * @param reason Motivo del salto, scritto nel log.
+ * @return EXIT_SUCCESS per proseguire, EXIT_FAILURE se il limite e stato superato.
+ */
+static int skip_sample(monitor_t *monitor, const char *reason)
+{
+	monitor->consecutive_failures++;
+	int log_status = daemon_log_write(monitor->log,
+					  "Campione saltato (%u consecutivi): %s",
+					  monitor->consecutive_failures, reason);
+	if (log_status != 0) {
+		return EXIT_FAILURE;
+	}
+	if (monitor->consecutive_failures >= MAX_CONSECUTIVE_SAMPLE_FAILURES) {
+		return report_error(monitor->log, "Troppi campioni consecutivi non validi.",
+				    "ERRORE: troppi campioni consecutivi non validi");
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
  * Esegue un campione completo: metriche locali, sensori SNMP, allarmi e
  * scrittura nel CSV.
  * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
@@ -999,16 +1086,17 @@ static int take_sample(monitor_t *monitor)
 		timestamp_status = get_current_timestamp(timestamp, sizeof(timestamp));
 	}
 	if (counters_status != 0 || timestamp_status != 0) {
-		return report_error(monitor->log,
-				    "Errore lettura metriche di sistema o orologio.",
-				    "ERRORE: lettura metriche di sistema o orologio");
+		/* I contatori di base restano invariati: il delta successivo copre anche il buco. */
+		return skip_sample(monitor, "lettura metriche di sistema o orologio");
 	}
 
 	double elapsed_seconds = seconds_between(&monitor->previous_time, &current_time);
 	if (elapsed_seconds <= 0) 
 	{
-		fprintf(stderr, "Intervallo di campionamento non valido.\n");
-		return EXIT_FAILURE;
+		monitor->previous_cpu = current_cpu;
+		monitor->previous_io = current_io;
+		monitor->previous_time = current_time;
+		return skip_sample(monitor, "intervallo di campionamento non valido; ricalibrazione");
 	}
 
 	double cpu_percent = metrics_cpu_usage_percent(&monitor->previous_cpu, &current_cpu);
@@ -1018,10 +1106,12 @@ static int take_sample(monitor_t *monitor)
 	int cpu_is_valid = isfinite(cpu_percent);
 	int io_is_valid = isfinite(io_mbps);
 	if (!cpu_is_valid || !io_is_valid) {
-		return report_error(
-			monitor->log,
-			"Contatori di sistema non validi o topologia dischi cambiata.",
-			"ERRORE: contatori di sistema non validi o topologia dischi cambiata");
+		/* Contatori non piu confrontabili (es. dischi cambiati): ricalibrazione. */
+		monitor->previous_cpu = current_cpu;
+		monitor->previous_io = current_io;
+		monitor->previous_time = current_time;
+		return skip_sample(monitor,
+				   "contatori non confrontabili (topologia dischi o CPU); ricalibrazione");
 	}
 
 	monitor->previous_cpu = current_cpu;
@@ -1053,6 +1143,7 @@ static int take_sample(monitor_t *monitor)
 		perror("Scrittura CSV o log");
 		return EXIT_FAILURE;
 	}
+	monitor->consecutive_failures = 0;
 	return EXIT_SUCCESS;
 }
 
@@ -1080,10 +1171,22 @@ static int schedule_next_sample(monitor_t *monitor, int *finished)
 		}
 	}
 
-	int advance_status = advance_deadline(&monitor->deadline, monitor->interval, &now);
+	unsigned long skipped = 0;
+	int advance_status = advance_deadline(&monitor->deadline, monitor->interval, &now,
+					      &skipped);
 	if (advance_status != 0) {
 		return report_error(monitor->log, "Scadenza di campionamento non valida.",
 				    "ERRORE: scadenza di campionamento non valida");
+	}
+	if (skipped > 0) {
+		int log_status = daemon_log_write(monitor->log,
+						  "Ciclo in ritardo: %lu campioni saltati "
+						  "(intervallo %u s).", skipped,
+						  monitor->interval);
+		if (log_status != 0) {
+			fprintf(stderr, "Errore scrittura log campioni saltati.\n");
+			return EXIT_FAILURE;
+		}
 	}
 	return EXIT_SUCCESS;
 }
@@ -1218,13 +1321,23 @@ static int build_events_path(const char *csv_path, char *events_path, size_t siz
  */
 static int build_default_csv_path(const daemon_log_t *log, char *csv_path, size_t size)
 {
-	snprintf(csv_path, size, "%s", log->filepath);
-	char *extension = strrchr(csv_path, '.');
-	if (extension == NULL) {
+	int written = snprintf(csv_path, size, "%s", log->filepath);
+	if (written < 0 || (size_t)written >= size) {
+		return -1;
+	}
+	/* Il punto deve stare nel nome del file, non in una directory. */
+	char *slash = strrchr(csv_path, '/');
+	char *name = slash != NULL ? slash + 1 : csv_path;
+	char *extension = strrchr(name, '.');
+	if (extension == NULL || extension == name) {
 		return -1;
 	}
 
-	memcpy(extension, ".csv", 5);
+	size_t prefix_length = (size_t)(extension - csv_path);
+	if (prefix_length + sizeof(".csv") > size) {
+		return -1;
+	}
+	memcpy(extension, ".csv", sizeof(".csv"));
 	return 0;
 }
 
@@ -1341,9 +1454,29 @@ static const char *select_csv_path(const program_options_t *options,
  * Crea il file CSV, sovrascrivendo quello esistente.
  * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver stampato l'errore.
  */
+/**
+ * Crea o tronca un file di output con gli stessi permessi del log (0600) e
+ * FD_CLOEXEC, cosi non viene ereditato dai processi avviati con exec.
+ * @return Stream aperto in scrittura, oppure NULL con errno impostato.
+ */
+static FILE *open_output_file(const char *path)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		return NULL;
+	}
+	FILE *file = fdopen(fd, "w");
+	if (file == NULL) {
+		int saved_errno = errno;
+		close(fd);
+		errno = saved_errno;
+	}
+	return file;
+}
+
 static int open_csv_file(daemon_resources_t *resources, const char *csv_path)
 {
-	resources->csv = fopen(csv_path, "w");
+	resources->csv = open_output_file(csv_path);
 	if (resources->csv == NULL) {
 		perror(csv_path);
 		return EXIT_FAILURE;
@@ -1425,7 +1558,7 @@ static int select_events_path(daemon_log_t *log, const char *csv_path,
  */
 static int open_events_file(daemon_resources_t *resources, const char *events_path)
 {
-	resources->events = fopen(events_path, "w");
+	resources->events = open_output_file(events_path);
 	if (resources->events == NULL) {
 		perror(events_path);
 		return report_error(resources->log, NULL,
@@ -1638,6 +1771,16 @@ static int launch_telegram_monitor(daemon_resources_t *resources,
 	if (monitor_pid == 0)
 	{
 		close(control_sockets[0]);// chiudi il lato del padre del socketpair nel figlio
+		/* Chiude CSV, log e socket SNMP ereditati: al figlio serve solo il canale. */
+		long max_fd = sysconf(_SC_OPEN_MAX);
+		if (max_fd < 0 || max_fd > 65536) {
+			max_fd = 65536;
+		}
+		for (int fd = STDERR_FILENO + 1; fd < max_fd; fd++) {
+			if (fd != control_sockets[1]) {
+				close(fd);
+			}
+		}
 		run_telegram_monitor(csv_path, control_sockets[1], &previous_mask);
 	}
 
@@ -2038,8 +2181,6 @@ int main(int argc, char **argv)
 		.check_only = 0,
 	};
 
-	printf("pid:%d \n", getpid());
-
 	options_result_t parsed = parse_options(argc, argv, &options);
 	if (parsed == OPTIONS_HELP_SHOWN || parsed == OPTIONS_VERSION_SHOWN) {
 		return EXIT_SUCCESS;
@@ -2062,6 +2203,8 @@ int main(int argc, char **argv)
 	if (options.check_only) {
 		return run_check(&options);
 	}
+
+	printf("pid:%d \n", getpid());
 
 	int handlers_status = install_stop_handlers();
 	if (handlers_status != 0) {
@@ -2087,6 +2230,13 @@ int main(int argc, char **argv)
 		return finish_program(&resources, EXIT_FAILURE);
 	}
 
+	/* SNMP prima del CSV: se l'ECC800 non risponde non resta un CSV vuoto. */
+	int snmp_status = start_snmp_session(&resources, &options);
+	if (snmp_status != EXIT_SUCCESS)
+	{
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+
 	int csv_status = open_csv_file(&resources, csv_path);
 	if (csv_status != EXIT_SUCCESS)
 	{
@@ -2101,12 +2251,6 @@ int main(int argc, char **argv)
 
 	int startup_status = log_startup(&log, options.ecc_host, csv_path);
 	if (startup_status != EXIT_SUCCESS)
-	{
-		return finish_program(&resources, EXIT_FAILURE);
-	}
-
-	int snmp_status = start_snmp_session(&resources, &options);
-	if (snmp_status != EXIT_SUCCESS)
 	{
 		return finish_program(&resources, EXIT_FAILURE);
 	}

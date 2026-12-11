@@ -364,7 +364,7 @@ static void test_alarm_change_logging(void)
 				   previous, 1, current, 1) == 0);
 	CHECK(fseek(csv, 0, SEEK_SET) == 0);
 	CHECK(fgets(line, sizeof(line), csv) != NULL);
-	CHECK(strstr(line, "\"2026-01-01 02:03:04\",\"alarm\",\"NUOVO\"") != NULL);
+	CHECK(strstr(line, "\"2026-01-02 03:04:05.123\",\"alarm\",\"NUOVO\"") != NULL);
 	CHECK(strstr(line, "\"alarm\",\"NUOVO\",\"#46160 | Major | Door open") != NULL);
 	CHECK(strstr(line, "rilevato:") == NULL);
 	CHECK(strstr(line, "ora ECC800: 2026-01-01 02:03:04") != NULL);
@@ -407,16 +407,17 @@ static void test_existing_alarms_keep_individual_times(void)
 				   NULL, 0, alarms, 4) == 0);
 	CHECK(fseek(csv, 0, SEEK_SET) == 0);
 	const char *expected[] = {
-		"\"2026-11-25 17:51:15\",\"alarm\",\"NUOVO\"",
-		"\"2026-11-25 23:21:09\",\"alarm\",\"NUOVO\"",
-		"\"2026-11-26 15:43:14\",\"alarm\",\"NUOVO\"",
-		"\"non disponibile\",\"alarm\",\"NUOVO\""
+		"ora ECC800: 2026-11-25 17:51:15",
+		"ora ECC800: 2026-11-25 23:21:09",
+		"ora ECC800: 2026-11-26 15:43:14",
+		"ora ECC800: non disponibile"
 	};
 	char line[512];
 	for (size_t i = 0; i < 4; i++) {
 		CHECK(fgets(line, sizeof(line), csv) != NULL);
+		/* Colonna timestamp = rilevamento; ora ECC800 nella descrizione. */
+		CHECK(strstr(line, "\"2026-11-30 16:00:00\",\"alarm\",\"NUOVO\"") != NULL);
 		CHECK(strstr(line, expected[i]) != NULL);
-		CHECK(strstr(line, "2026-11-30 16:00:00") == NULL);
 	}
 	CHECK(strstr(line, "ora ECC800: non disponibile") != NULL);
 	CHECK(fclose(csv) == 0);
@@ -507,17 +508,20 @@ static void test_advance_deadline(void)
 {
 	struct timespec deadline = {.tv_sec = 100};
 	struct timespec now = {.tv_sec = 101};
-	CHECK(advance_deadline(&deadline, 2, &now) == 0);
+	unsigned long skipped = 99;
+	CHECK(advance_deadline(&deadline, 2, &now, &skipped) == 0);
 	CHECK(deadline.tv_sec == 102);
+	CHECK(skipped == 0);
 
 	deadline.tv_sec = 100;
 	now.tv_sec = 105;
-	CHECK(advance_deadline(&deadline, 2, &now) == 0);
+	CHECK(advance_deadline(&deadline, 2, &now, &skipped) == 0);
 	CHECK(deadline.tv_sec == 104);
+	CHECK(skipped == 1);
 
 	deadline.tv_sec = 100;
 	now.tv_sec = 106;
-	CHECK(advance_deadline(&deadline, 2, &now) == 0);
+	CHECK(advance_deadline(&deadline, 2, &now, NULL) == 0);
 	CHECK(deadline.tv_sec == 106);
 }
 

@@ -19,8 +19,10 @@
 #define ALARM_POSITION_OID ".1.3.6.1.4.1.2011.6.178.1.1.1.2.4.1.6"
 
 /*
- * L'ECC800 e avanti di circa 6 h 58 min rispetto al PC: fuso UTC+8 contro
- * UTC+1 (7 h) con circa 2 minuti di scarto dell'orologio.
+ * IPOTESI, non misura automatica: all'installazione l'ECC800 era avanti di
+ * circa 6 h 58 min rispetto al PC (UTC+8 contro UTC+1, con circa 2 minuti di
+ * deriva). Non segue ora legale ne regolazioni dell'orologio della centralina:
+ * se cambiano, impostare ECC_CLOCK_OFFSET_SECONDS.
  */
 #define ECC_CLOCK_OFFSET_DEFAULT_SECONDS (-(6L * 3600 + 58L * 60))
 
@@ -178,6 +180,17 @@ static void initialize_metrics(fusion_module_metrics_t *metrics, const char *err
 	}
 }
 
+/** Scrive lo stesso errore nei soli sensori [first, first + count). */
+static void set_range_error(fusion_module_metrics_t *metrics, size_t first, size_t count,
+			    const char *error)
+{
+	for (size_t i = first; i < first + count; i++) {
+		metrics->sensors[i].value = 0;
+		snprintf(metrics->sensors[i].error, sizeof(metrics->sensors[i].error),
+			 "%s", error);
+	}
+}
+
 /**
  * Decodifica nei sensori [first, first + count) i valori di una risposta GET.
  * Le variabili devono arrivare nello stesso ordine dei sensori richiesti;
@@ -220,14 +233,14 @@ static void decode_response(fusion_module_metrics_t *metrics, size_t first, size
 
 /**
  * Legge con una sola richiesta GET i sensori [first, first + count).
- * @return 0 se la risposta e valida, -1 altrimenti (metrics riempito con l'errore).
+ * @return 0 se la risposta e valida, -1 altrimenti (errore nei soli sensori del gruppo).
  */
 static int read_sensor_range(fusion_module_metrics_t *metrics, size_t first, size_t count)
 {
 	// Crea una richiesta SNMP di tipo GET per leggere i sensori.
 	netsnmp_pdu *request = snmp_pdu_create(SNMP_MSG_GET);
 	if (request == NULL) {
-		initialize_metrics(metrics, "Memoria insufficiente per richiesta SNMP");
+		set_range_error(metrics, first, count, "Memoria insufficiente per richiesta SNMP");
 		errno = ENOMEM;
 		return -1;
 	}
@@ -236,7 +249,7 @@ static int read_sensor_range(fusion_module_metrics_t *metrics, size_t first, siz
 								 sensors[i].length);
 		if (added == NULL) {
 			snmp_free_pdu(request);
-			initialize_metrics(metrics, "Memoria insufficiente per OID SNMP");
+			set_range_error(metrics, first, count, "Memoria insufficiente per OID SNMP");
 			errno = ENOMEM;
 			return -1;
 		}
@@ -248,9 +261,9 @@ static int read_sensor_range(fusion_module_metrics_t *metrics, size_t first, siz
 	int succeeded = status == STAT_SUCCESS && response != NULL &&
 		response->errstat == SNMP_ERR_NOERROR;
 	if (!succeeded) {
-		initialize_metrics(metrics,
-				   request_failure_message(status, response, "Timeout SNMP",
-							   "Errore comunicazione SNMP"));
+		set_range_error(metrics, first, count,
+				request_failure_message(status, response, "Timeout SNMP",
+							"Errore comunicazione SNMP"));
 		if (response != NULL) {
 			snmp_free_pdu(response);
 		}
@@ -275,15 +288,17 @@ int snmp_client_read_metrics(fusion_module_metrics_t *metrics)
 	}
 
 	initialize_metrics(metrics, "OID assente nella risposta");
+	/* Un gruppo in errore non invalida i gruppi gia letti ne blocca i successivi. */
+	int result = 0;
 	for (size_t first = 0; first < FUSION_SENSOR_COUNT; first += SENSORS_PER_REQUEST) {
 		size_t remaining = FUSION_SENSOR_COUNT - first;
 		size_t count = remaining < SENSORS_PER_REQUEST ? remaining : SENSORS_PER_REQUEST;
 		int range_status = read_sensor_range(metrics, first, count);
 		if (range_status != 0) {
-			return -1;
+			result = -1;
 		}
 	}
-	return 0;
+	return result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -797,15 +812,16 @@ static oid *get_priv_proto_oid(const char *proto, size_t *oid_len)
 		*oid_len = USM_PRIV_PROTO_DES_LEN;
 		return usmDESPrivProtocol;
 	}
-	if (strcmp(proto, "AES") == 0 || strcmp(proto, "AES-128") == 0) {
+	if (strcmp(proto, "AES") == 0 || strcmp(proto, "AES-128") == 0 ||
+	    strcmp(proto, "AES128") == 0) {
 		*oid_len = USM_PRIV_PROTO_AES_LEN;
 		return usmAESPrivProtocol;
 	}
-	if (strcmp(proto, "AES-192") == 0) {
+	if (strcmp(proto, "AES-192") == 0 || strcmp(proto, "AES192") == 0) {
 		*oid_len = sizeof(usmAES192PrivProtocol) / sizeof(oid);
 		return usmAES192PrivProtocol;
 	}
-	if (strcmp(proto, "AES-256") == 0) {
+	if (strcmp(proto, "AES-256") == 0 || strcmp(proto, "AES256") == 0) {
 		*oid_len = sizeof(usmAES256PrivProtocol) / sizeof(oid);
 		return usmAES256PrivProtocol;
 	}

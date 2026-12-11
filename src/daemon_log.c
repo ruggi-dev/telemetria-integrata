@@ -1,6 +1,7 @@
 #include "daemon_log.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +55,7 @@ int daemon_log_open(daemon_log_t *log)
 		return -1;
 	}
 
-	int fd = mkstemps(log->filepath, 4);
+	int fd = mkostemps(log->filepath, 4, O_CLOEXEC);
 	if (fd < 0) {
 		perror(log->filepath);
 		return -1;

@@ -75,6 +75,11 @@ e le credenziali corrispondenti alla configurazione ECC800, ad esempio:
 
 ```bash
 # SNMPv3 (parametri comuni)
+# Tutte le variabili vanno esportate (export) nella stessa shell che avvia il
+# daemon: una variabile senza export non è visibile al programma.
+# Le variabili SNMP_DORADO_HOST, DORADO_SNMP_AUTH_PASS e DORADO_SNMP_PRIV_PASS
+# riguardano lo storage Dorado e non sono lette da fusionmodule-daemon.
+# Non salvare le password reali nel repository.
 export SNMP_USER='utente-snmp'
 export SNMP_AUTH_PROTO='SHA256'
 export SNMP_PRIV_PROTO='AES-256'
@@ -181,11 +186,10 @@ le richieste SNMP seguono la lettura delle metriche locali, quindi i valori non
 sono necessariamente simultanei. Quando cambia l'elenco degli allarmi, il CSV
 contiene anche una riga `origine=alarm` con l'evento, l'indice, la gravità e
 il testo, oltre all'ora di inizio comunicata dall'ECC800, eventualmente
-corretta dall'offset descritto sotto. Per `NUOVO`, il campo `timestamp`
-riporta tale ora di inizio. Se l'ora ECC800
-non è disponibile, `timestamp` e descrizione indicano `non disponibile`.
-Per `RIENTRATO`, `timestamp` è l'ora in cui il daemon ha rilevato il rientro,
-mentre la descrizione conserva l'ora di inizio dell'allarme.
+corretta dall'offset descritto sotto. Per `NUOVO` e `RIENTRATO` il campo
+`timestamp` è l'ora in cui il daemon ha rilevato l'evento, così il CSV resta
+in ordine cronologico; l'ora di inizio ECC800 è nella descrizione
+(`ora ECC800: ...`, oppure `non disponibile`).
 Il CSV è la sorgente dello storico consultabile da Telegram. Il log principale
 rimane in `output/`; se si specifica un CSV con `-o`, il log eventi
 `*.alarms.log` viene creato accanto a quel CSV. Anche il log eventi deve essere
@@ -193,8 +197,11 @@ un nuovo file.
 
 
 Per impostazione predefinita il daemon sottrae 6 ore e 58 minuti dall'ora
-degli allarmi ECC800, sulla base della configurazione originaria. È un offset
-fisso, non un adattamento automatico al fuso orario o all'ora legale. Per
+degli allarmi ECC800. Il valore è un'**ipotesi**, stimata confrontando gli
+orologi all'installazione (ECC800 in UTC+8, PC in UTC+1, circa 2 minuti di
+deriva). È un offset fisso, non un adattamento automatico al fuso orario,
+all'ora legale o a una regolazione dell'orologio della centralina: va
+ricontrollato dopo ogni cambio d'ora. Per
 adattarlo alla propria installazione, imposta
 `ECC_CLOCK_OFFSET_SECONDS` (secondi da sommare all'ora ECC800; `0` la lascia
 invariata). La correzione è applicata alle date riconosciute nel formato
