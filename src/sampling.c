@@ -1,0 +1,406 @@
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <limits.h>
+#include <math.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "cli.h"
+#include "daemon_log.h"
+#include "metrics.h"
+#include "snmp_metrics.h"
+#include "telegram_control.h"
+#include "fusion_thresholds.h"
+#include "signals.h"
+#include "time_utils.h"
+#include "alarms.h"
+#include "monitor.h"
+#include "csv_writer.h"
+#include "cpu_throttle.h"
+#include "sampling.h"
+#include "options.h"
+#include "startup.h"
+#include "telegram_launcher.h"
+
+/**
+ * Legge gli allarmi dall'ECC800 se sono trascorsi ALARM_POLL_SECONDS dall'ultima
+ * lettura (o se non sono mai stati letti) e ne registra i cambiamenti.
+ * Negli altri cicli resta valido l'elenco dell'ultima lettura.
+ * @param now Istante monotono del campione corrente.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+int update_alarms_if_due(monitor_t *monitor, const char *timestamp,
+				const struct timespec *now)
+{
+	
+	alarm_tracker_t *tracker = &monitor->alarm_tracker;
+	int is_due = 1;
+	if (tracker->polled_once) {
+		double seconds_since_poll = seconds_between(&tracker->last_poll, now);
+		is_due = seconds_since_poll >= ALARM_POLL_SECONDS;
+	}
+	if (!is_due) {
+		return EXIT_SUCCESS;
+	}
+
+	active_alarm_t updated[SNMP_MAX_ACTIVE_ALARMS] = {0};
+	size_t updated_count = 0;
+	char alarm_error[SNMP_METRIC_ERROR_SIZE];
+	int alarm_status = snmp_client_read_alarms(updated, SNMP_MAX_ACTIVE_ALARMS,
+						   &updated_count, alarm_error,
+						   sizeof(alarm_error));
+
+	if (alarm_status == 0) {
+		int record_status = record_alarm_changes(
+			monitor->csv, monitor->events, monitor->log, timestamp,
+			tracker->alarms, tracker->count, updated, updated_count);
+		/* Il tracker si aggiorna comunque: un errore a meta non deve far
+		 * riscrivere gli stessi eventi al ciclo successivo. */
+		memcpy(tracker->alarms, updated, updated_count * sizeof(updated[0]));
+		tracker->count = updated_count;
+		if (record_status != 0) {
+			return report_error(monitor->log,
+					    "Errore scrittura log eventi allarme.",
+					    "ERRORE: scrittura log eventi allarme");
+		}
+		if (tracker->failed_polls >= ALARM_STALE_POLLS) {
+			daemon_log_write(monitor->log, "Lettura allarmi ripristinata.");
+		}
+		tracker->failed_polls = 0;
+	} else {
+		tracker->failed_polls++;
+		if (tracker->failed_polls == ALARM_STALE_POLLS) {
+			daemon_log_write(monitor->log,
+					 "Elenco allarmi scaduto dopo %u letture fallite: "
+					 "ignorato per il throttling CPU.", tracker->failed_polls);
+		}
+		int log_status = daemon_log_write(monitor->log, "ERRORE SNMP allarmi: %s",
+						  alarm_error);
+		if (log_status != 0) {
+			return report_error(monitor->log, "Errore scrittura log.",
+					    "ERRORE scrittura log lettura allarmi");
+		}
+	}
+
+	int clock_status = clock_gettime(CLOCK_MONOTONIC, &tracker->last_poll);
+	if (clock_status != 0) {
+		perror("clock_gettime");
+		return EXIT_FAILURE;
+	}
+	tracker->polled_once = 1;
+	return EXIT_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Ciclo di campionamento                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Legge i contatori CPU e I/O e l'istante monotono del campione.
+ * @param cpu Destinazione dei contatori CPU.
+ * @param io Destinazione dei contatori I/O.
+ * @param sample_time Destinazione dell'istante di lettura.
+ * @return 0 se tutte le letture riescono, -1 in caso di errore.
+ */
+int read_system_counters(cpu_times_t *cpu, io_stats_t *io,
+				struct timespec *sample_time)
+{
+	int cpu_status = metrics_read_cpu(cpu);
+	if (cpu_status != 0) {
+		return -1;
+	}
+	int io_status = metrics_read_io(io);
+	if (io_status != 0) {
+		return -1;
+	}
+
+	int clock_status = clock_gettime(CLOCK_MONOTONIC, sample_time);
+	return clock_status;
+}
+
+/**
+ * Imposta la prima scadenza di campionamento e, se richiesta, la fine della
+ * raccolta.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE se i tempi non sono rappresentabili.
+ */
+int schedule_first_sample(monitor_t *monitor)
+{
+	monitor->deadline = monitor->previous_time;
+	monitor->finish = monitor->previous_time;
+
+	// controlla eventuale overflow
+	int deadline_overflow = __builtin_add_overflow(
+		monitor->deadline.tv_sec, monitor->interval, &monitor->deadline.tv_sec);
+
+	int finish_overflow = 0;
+	if (!deadline_overflow && monitor->duration != 0) {
+		finish_overflow = __builtin_add_overflow(
+			monitor->finish.tv_sec, monitor->duration, &monitor->finish.tv_sec);
+	}
+
+	if (deadline_overflow || finish_overflow) {
+		return report_error(monitor->log, "Scadenza di campionamento non valida.",
+				    "ERRORE: scadenza di campionamento non valida");
+	}
+	return EXIT_SUCCESS;
+}
+
+/** Vero se la durata richiesta termina prima della prossima scadenza. */
+int finish_is_before_next_sample(const monitor_t *monitor)
+{
+	if (monitor->duration == 0) {
+		return 0;
+	}
+	double seconds_after_finish = seconds_between(&monitor->finish, &monitor->deadline);
+	return seconds_after_finish > 0;
+}
+
+/**
+ * Registra un campione saltato per errore locale. Il daemon continua finche i
+ * salti consecutivi non raggiungono MAX_CONSECUTIVE_SAMPLE_FAILURES.
+ * @param reason Motivo del salto, scritto nel log.
+ * @return EXIT_SUCCESS per proseguire, EXIT_FAILURE se il limite e stato superato.
+ */
+int skip_sample(monitor_t *monitor, const char *reason)
+{
+	monitor->consecutive_failures++;
+	int log_status = daemon_log_write(monitor->log,
+					  "Campione saltato (%u consecutivi): %s",
+					  monitor->consecutive_failures, reason);
+	if (log_status != 0) {
+		return EXIT_FAILURE;
+	}
+	if (monitor->consecutive_failures >= MAX_CONSECUTIVE_SAMPLE_FAILURES) {
+		return report_error(monitor->log, "Troppi campioni consecutivi non validi.",
+				    "ERRORE: troppi campioni consecutivi non validi");
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Esegue un campione completo: metriche locali, sensori SNMP, allarmi e
+ * scrittura nel CSV.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+int take_sample(monitor_t *monitor)
+{
+	cpu_times_t current_cpu;
+	io_stats_t current_io;
+	struct timespec current_time;
+	char timestamp[64];
+
+	int counters_status = read_system_counters(&current_cpu, &current_io, &current_time);
+	int timestamp_status = -1;
+	if (counters_status == 0) {
+		timestamp_status = get_current_timestamp(timestamp, sizeof(timestamp));
+	}
+	if (counters_status != 0 || timestamp_status != 0) {
+		/* I contatori di base restano invariati: il delta successivo copre anche il buco. */
+		return skip_sample(monitor, "lettura metriche di sistema o orologio");
+	}
+
+	double elapsed_seconds = seconds_between(&monitor->previous_time, &current_time);
+	if (elapsed_seconds <= 0) 
+	{
+		monitor->previous_cpu = current_cpu;
+		monitor->previous_io = current_io;
+		monitor->previous_time = current_time;
+		return skip_sample(monitor, "intervallo di campionamento non valido; ricalibrazione");
+	}
+
+	double cpu_percent = metrics_cpu_usage_percent(&monitor->previous_cpu, &current_cpu);
+	double io_mbps = metrics_io_throughput_mbps(&monitor->previous_io, &current_io, elapsed_seconds);
+
+	//controlla se NaN o infinito
+	int cpu_is_valid = isfinite(cpu_percent);
+	int io_is_valid = isfinite(io_mbps);
+	if (!cpu_is_valid || !io_is_valid) {
+		/* Contatori non piu confrontabili (es. dischi cambiati): ricalibrazione. */
+		monitor->previous_cpu = current_cpu;
+		monitor->previous_io = current_io;
+		monitor->previous_time = current_time;
+		return skip_sample(monitor,
+				   "contatori non confrontabili (topologia dischi o CPU); ricalibrazione");
+	}
+
+	monitor->previous_cpu = current_cpu;
+	monitor->previous_io = current_io;
+	monitor->previous_time = current_time;
+
+	fusion_module_metrics_t metrics;
+	int snmp_status = snmp_client_read_metrics(&metrics);
+
+	int alarms_status = update_alarms_if_due(monitor, timestamp, &current_time);
+	if (alarms_status != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+
+
+	
+	int choose_state_status = update_cpu_state(monitor, &metrics, timestamp);
+	if(choose_state_status != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+	
+
+	alarm_counts_t alarm_counts = count_alarm_levels(monitor->alarm_tracker.alarms,
+							 monitor->alarm_tracker.count);
+	int write_status = write_cycle_results(monitor->csv, monitor->log, timestamp,
+					       cpu_percent, io_mbps, &metrics,
+					       &alarm_counts, snmp_status);
+	if (write_status != 0) {
+		perror("Scrittura CSV o log");
+		return EXIT_FAILURE;
+	}
+	monitor->consecutive_failures = 0;
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Prepara la scadenza del campione successivo.
+ * @param finished Impostato a 1 se la durata richiesta e stata raggiunta.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+int schedule_next_sample(monitor_t *monitor, int *finished)
+{
+	struct timespec now;
+	*finished = 0;
+
+	int clock_status = clock_gettime(CLOCK_MONOTONIC, &now);
+	if (clock_status != 0) {
+		perror("clock_gettime");
+		return EXIT_FAILURE;
+	}
+
+	if (monitor->duration != 0) {
+		double seconds_past_finish = seconds_between(&monitor->finish, &now);
+		if (seconds_past_finish >= 0) {
+			*finished = 1;
+			return EXIT_SUCCESS;
+		}
+	}
+
+	unsigned long skipped = 0;
+	int advance_status = advance_deadline(&monitor->deadline, monitor->interval, &now,
+					      &skipped);
+	if (advance_status != 0) {
+		return report_error(monitor->log, "Scadenza di campionamento non valida.",
+				    "ERRORE: scadenza di campionamento non valida");
+	}
+	if (skipped > 0) {
+		int log_status = daemon_log_write(monitor->log,
+						  "Ciclo in ritardo: %lu campioni saltati "
+						  "(intervallo %u s).", skipped,
+						  monitor->interval);
+		if (log_status != 0) {
+			fprintf(stderr, "Errore scrittura log campioni saltati.\n");
+			return EXIT_FAILURE;
+		}
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Legge le metriche iniziali e calcola la prima scadenza di campionamento.
+ * @param monitor Stato da inizializzare; csv, events, log, interval e duration
+ *        devono essere gia impostati.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+int prepare_monitor(monitor_t *monitor)
+{
+	// legge CPU e memorizza il timestamp corrente
+	int initial_status = read_system_counters(&monitor->previous_cpu,
+						  &monitor->previous_io,
+						  &monitor->previous_time);
+	if (initial_status != 0) {
+		return report_error(monitor->log,
+				    "Impossibile leggere le metriche iniziali.",
+				    "ERRORE: lettura metriche iniziali");
+	}
+
+	// prepara le scadenze che verranno usate nel ciclo di campionamento
+	int first_sample_status = schedule_first_sample(monitor);
+	if (first_sample_status != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+	int cpu_state_log_status = debug_cpu_state(monitor, NULL);
+	if (cpu_state_log_status != EXIT_SUCCESS)
+	{
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Ripete attesa, campionamento e calcolo della scadenza successiva finche non
+ * arriva un segnale di arresto o scade la durata richiesta.
+ * @return EXIT_SUCCESS all'arresto normale, EXIT_FAILURE in caso di errore.
+ */
+int run_sampling_loop(monitor_t *monitor)
+{
+	int exit_status = EXIT_SUCCESS;
+
+	while (!stopping)
+	{
+		int finish_comes_first = finish_is_before_next_sample(monitor);
+		const struct timespec *wakeup = &monitor->deadline;
+		if (finish_comes_first)
+		{
+			wakeup = &monitor->finish;
+		}
+
+		int wait_status = wait_for_deadline(wakeup);
+		if (wait_status != 0)
+		{
+			perror("Attesa campione");
+			exit_status = EXIT_FAILURE;
+			break;
+		}
+		if (stopping || finish_comes_first)
+		{
+			break;
+		}
+
+		exit_status = take_sample(monitor);
+		if (exit_status != EXIT_SUCCESS)
+		{
+			break;
+		}
+
+		int finished = 0;
+		exit_status = schedule_next_sample(monitor, &finished);
+		if (exit_status != EXIT_SUCCESS || finished)
+		{
+			break;
+		}
+	}
+	return exit_status;
+}
+
+/**
+ * Registra nel log il motivo dell'arresto.
+ * @param exit_status Esito della raccolta.
+ * @return exit_status, oppure EXIT_FAILURE se la scrittura nel log fallisce.
+ */
+int log_stop_reason(daemon_log_t *log, int exit_status)
+{
+	const char *stop_reason = exit_status != EXIT_SUCCESS ? "errore" :
+		stopping == SIGINT ? "interruzione dell'utente (SIGINT)" :
+		stopping == SIGTERM ? "richiesta di arresto (SIGTERM)" : "completato";
+	int log_status = daemon_log_write(log, "Arresto: %s", stop_reason);
+	if (log_status != 0) {
+		fprintf(stderr, "Errore scrittura log\n");
+		return EXIT_FAILURE;
+	}
+	return exit_status;
+}
+

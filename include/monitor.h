@@ -1,0 +1,41 @@
+#ifndef MONITOR_H
+#define MONITOR_H
+
+#include <stdio.h>
+#include <time.h>
+#include "alarms.h"
+#include "daemon_log.h"
+#include "metrics.h"
+#include "fusion_thresholds.h"
+
+/* Tutto lo stato necessario al ciclo di campionamento. */
+typedef struct {
+	FILE *csv;
+	FILE *events;
+	daemon_log_t *log;
+	unsigned int interval;
+	unsigned int duration;
+
+	cpu_times_t previous_cpu;
+	io_stats_t previous_io;
+	struct timespec previous_time;
+
+	struct timespec deadline;
+	struct timespec finish;
+
+	alarm_tracker_t alarm_tracker;
+
+	cpu_limit_state_t cpu_state;
+
+	/* Campioni consecutivi saltati per errori locali; azzerato a ogni campione valido. */
+	unsigned int consecutive_failures;
+
+	/* Ultimo esito di temperature_alarm_is_active, per loggare solo i cambi. */
+	int temperature_alarm_reported;
+} monitor_t;
+
+/* Numero di campioni saltati di seguito oltre il quale il daemon si arresta. */
+#define MAX_CONSECUTIVE_SAMPLE_FAILURES 10
+
+
+#endif /* MONITOR_H */

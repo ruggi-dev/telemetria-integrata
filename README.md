@@ -5,8 +5,10 @@ FusionModule800 per Linux e WSL 2.
 
 ## Problemi e modifiche da apportare
 
-Se il messaggio di rientro di un allarme non viene ricevuto allora lo scheduler 
-potrebbe rimanere in stato di allamre attivo, anche se finora ogni messaggio snmp è stato letto con successo
+Se il messaggio di rientro di un allarme non viene ricevuto, lo scheduler
+potrebbe restare in stato di allarme attivo, anche se finora ogni messaggio SNMP
+è stato letto con successo. Dopo 3 letture allarmi fallite di seguito l'elenco
+non viene più usato per la limitazione della CPU.
 
 ## Funzionalità
 
@@ -67,6 +69,35 @@ make
 I sorgenti C sono in `src/`, gli header in `include/`, lo script Bash originale
 in `scripts/`, i test in `tests/` e i CSV generati in `output/`. Gli eseguibili
 compilati vengono collocati in `build/`.
+
+### Struttura dei sorgenti
+
+Il daemon è diviso in moduli per argomento; ogni file `src/<modulo>.c` ha il
+proprio header `include/<modulo>.h`.
+
+| File | Contenuto |
+|---|---|
+| `fusionmodule_daemon.c` | `main`: sequenza di avvio, campionamento e arresto |
+| `options.c` | opzioni da riga di comando e variabili d'ambiente, `--help`, validazione e configurazione SNMP |
+| `startup.c` | percorsi di CSV ed eventi, apertura e chiusura delle risorse, modalità `--check` |
+| `signals.c` | gestione di `SIGINT`/`SIGTERM` (flag `stopping`) e `report_error` |
+| `time_utils.c` | timestamp, intervalli, attesa e avanzamento delle scadenze |
+| `sampling.c` | ciclo di campionamento, campioni saltati, lettura periodica degli allarmi |
+| `alarms.c` | eventi `NUOVO`/`RIENTRATO`, confronto tra allarmi, conteggi per gravità |
+| `cpu_throttle.c` | sensore e allarme di temperatura, stato di limitazione CPU |
+| `csv_writer.c` | apertura dei file di output (0600), righe e intestazione del CSV |
+| `telegram_launcher.c` | avvio e arresto del processo `telegram-dashboard` |
+| `snmp_metrics.c`, `snmp_oid.c` | sessione SNMPv3, lettura di sensori e allarmi ECC800 |
+| `metrics.c` | contatori CPU e I/O da `/proc` |
+| `daemon_log.c` | log del daemon |
+| `cli.c` | conversione dei valori numerici delle opzioni |
+| `telegram_dashboard.c` | programma separato della dashboard Telegram |
+
+I tipi condivisi sono in `include/monitor.h` (stato del ciclo, `monitor_t`),
+`include/alarms.h` (tracker allarmi), `include/options.h` (opzioni del
+programma) e `include/startup.h` (risorse aperte, `daemon_resources_t`).
+Il Makefile elenca i moduli in `MODULE_SRCS` e ricompila quando cambia un
+qualsiasi header in `include/`.
 
 ## Avvio
 
