@@ -1,50 +1,99 @@
-CC = gcc
-CFLAGS ?= -std=gnu99 -Wall -Wextra -O2
-CPPFLAGS += -Iinclude
+# Telemetria integrata: fusionmodule-daemon e telegram-dashboard.
+# Variabili sovrascrivibili da riga di comando, es.: make CFLAGS='-O0 -g'
+
+CC       ?= gcc
+PKG_CONFIG ?= pkg-config
+
+# Opzioni comuni a entrambi i programmi.
+WARNINGS  = -Wall -Wextra -Wformat -Werror=format-security
+HARDENING = -fstack-protector-strong -fstack-clash-protection -fcf-protection
+CFLAGS   ?= -O2 -g
+CPPFLAGS ?= -D_FORTIFY_SOURCE=3
+LDFLAGS  ?= -Wl,-z,relro -Wl,-z,now
+
+# Opzioni fisse del progetto (non sovrascritte da CFLAGS/CPPFLAGS esterni).
+ALL_CFLAGS   = -std=gnu99 $(WARNINGS) $(HARDENING) $(CFLAGS)
+ALL_CPPFLAGS = -Iinclude -D_GNU_SOURCE -MMD -MP $(CPPFLAGS)
+
+# Librerie esterne tramite pkg-config.
+NETSNMP_CFLAGS   := $(shell $(PKG_CONFIG) --cflags netsnmp)
+NETSNMP_LIBS     := $(shell $(PKG_CONFIG) --libs netsnmp) -lssl -lcrypto -lm
+TELEGRAM_CFLAGS  := $(shell $(PKG_CONFIG) --cflags libcurl json-c)
+TELEGRAM_LIBS    := $(shell $(PKG_CONFIG) --libs libcurl json-c)
+
 BUILD_DIR = build
-DAEMON_TARGET = $(BUILD_DIR)/fusionmodule-daemon
-FUSION_TEST_TARGET = $(BUILD_DIR)/test-fusionmodule
-TELEGRAM_TARGET = $(BUILD_DIR)/telegram-dashboard
+OBJ_DIR   = $(BUILD_DIR)/obj
+
+DAEMON_TARGET        = $(BUILD_DIR)/fusionmodule-daemon
+FUSION_TEST_TARGET   = $(BUILD_DIR)/test-fusionmodule
+TELEGRAM_TARGET      = $(BUILD_DIR)/telegram-dashboard
 TELEGRAM_TEST_TARGET = $(BUILD_DIR)/test-telegram-dashboard
-NETSNMP_CFLAGS = $(shell net-snmp-config --cflags)
-NETSNMP_LIBS = $(shell net-snmp-config --libs)
 
-MODULE_SRCS = src/signals.c src/time_utils.c src/alarms.c src/csv_writer.c src/cpu_throttle.c src/sampling.c src/options.c src/startup.c src/telegram_launcher.c
+# Moduli del daemon, condivisi con il test.
+MODULE_SRCS = src/signals.c src/time_utils.c src/alarms.c src/csv_writer.c \
+              src/cpu_throttle.c src/sampling.c src/options.c src/startup.c \
+              src/telegram_launcher.c
 COMMON_SRCS = src/cli.c src/metrics.c src/daemon_log.c src/snmp_oid.c
-DAEMON_HEADERS = $(wildcard include/*.h)
+LIB_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(MODULE_SRCS) $(COMMON_SRCS))
 
-.PHONY: all clean test fusionmodule-daemon telegram-dashboard test-telegram-dashboard
+DAEMON_OBJS        = $(OBJ_DIR)/fusionmodule_daemon.o $(OBJ_DIR)/snmp_metrics.o $(LIB_OBJS)
+# Il test include fusionmodule_daemon.c e snmp_metrics.c (main rinominato, mock SNMP).
+FUSION_TEST_OBJS   = $(OBJ_DIR)/test_fusionmodule.o $(LIB_OBJS)
+TELEGRAM_OBJS      = $(OBJ_DIR)/telegram_dashboard.o
+# Il test include telegram_dashboard.c.
+TELEGRAM_TEST_OBJS = $(OBJ_DIR)/test_telegram_dashboard.o
+
+ALL_OBJS = $(DAEMON_OBJS) $(FUSION_TEST_OBJS) $(TELEGRAM_OBJS) $(TELEGRAM_TEST_OBJS)
+
+.PHONY: all clean test check fusionmodule-daemon telegram-dashboard test-telegram-dashboard
 
 all: $(DAEMON_TARGET) $(TELEGRAM_TARGET)
 
 fusionmodule-daemon: $(DAEMON_TARGET)
-
 telegram-dashboard: $(TELEGRAM_TARGET)
-
-test-telegram-dashboard: $(TELEGRAM_TEST_TARGET)
-	./$(TELEGRAM_TEST_TARGET)
 
 test: $(FUSION_TEST_TARGET)
 	./$(FUSION_TEST_TARGET)
 
-$(BUILD_DIR):
+test-telegram-dashboard: $(TELEGRAM_TEST_TARGET)
+	./$(TELEGRAM_TEST_TARGET)
+
+# Convenzione GNU: "make check" esegue tutti i test.
+check: test test-telegram-dashboard
+
+# --- Link ---------------------------------------------------------------
+
+$(DAEMON_TARGET): $(DAEMON_OBJS)
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(NETSNMP_LIBS)
+
+$(FUSION_TEST_TARGET): $(FUSION_TEST_OBJS)
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(NETSNMP_LIBS)
+
+$(TELEGRAM_TARGET): $(TELEGRAM_OBJS)
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(TELEGRAM_LIBS)
+
+$(TELEGRAM_TEST_TARGET): $(TELEGRAM_TEST_OBJS)
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(TELEGRAM_LIBS)
+
+# --- Compilazione -------------------------------------------------------
+
+$(OBJ_DIR)/telegram_dashboard.o: src/telegram_dashboard.c | $(OBJ_DIR)
+	$(CC) $(ALL_CPPFLAGS) $(TELEGRAM_CFLAGS) $(ALL_CFLAGS) -c -o $@ $<
+
+$(OBJ_DIR)/test_telegram_dashboard.o: tests/test_telegram_dashboard.c | $(OBJ_DIR)
+	$(CC) $(ALL_CPPFLAGS) $(TELEGRAM_CFLAGS) $(ALL_CFLAGS) -c -o $@ $<
+
+$(OBJ_DIR)/%.o: src/%.c | $(OBJ_DIR)
+	$(CC) $(ALL_CPPFLAGS) $(NETSNMP_CFLAGS) $(ALL_CFLAGS) -c -o $@ $<
+
+$(OBJ_DIR)/%.o: tests/%.c | $(OBJ_DIR)
+	$(CC) $(ALL_CPPFLAGS) $(NETSNMP_CFLAGS) $(ALL_CFLAGS) -c -o $@ $<
+
+$(OBJ_DIR):
 	mkdir -p $@
 
-$(DAEMON_TARGET): src/fusionmodule_daemon.c src/snmp_metrics.c $(MODULE_SRCS) $(COMMON_SRCS) $(DAEMON_HEADERS) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(NETSNMP_CFLAGS) $(LDFLAGS) \
-		-o $@ src/fusionmodule_daemon.c src/snmp_metrics.c $(MODULE_SRCS) $(COMMON_SRCS) $(LDLIBS) $(NETSNMP_LIBS)
-
-# Il test include fusionmodule_daemon.c e snmp_metrics.c (per il mock SNMP).
-$(FUSION_TEST_TARGET): tests/test_fusionmodule.c src/fusionmodule_daemon.c src/snmp_metrics.c $(MODULE_SRCS) $(COMMON_SRCS) $(DAEMON_HEADERS) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(NETSNMP_CFLAGS) $(LDFLAGS) \
-		-o $@ tests/test_fusionmodule.c $(MODULE_SRCS) $(COMMON_SRCS) $(LDLIBS) $(NETSNMP_LIBS)
-
-$(TELEGRAM_TARGET): src/telegram_dashboard.c include/fusion_sensors.h include/telegram_control.h | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ src/telegram_dashboard.c $(LDLIBS) -lcurl -ljson-c
-
-$(TELEGRAM_TEST_TARGET): tests/test_telegram_dashboard.c src/telegram_dashboard.c include/fusion_sensors.h include/telegram_control.h | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_telegram_dashboard.c $(LDLIBS) -lcurl -ljson-c
-
 clean:
-	rm -f $(DAEMON_TARGET) $(FUSION_TEST_TARGET) $(TELEGRAM_TARGET) $(TELEGRAM_TEST_TARGET)
+	rm -rf $(BUILD_DIR)
 
+# Dipendenze dagli header generate da -MMD.
+-include $(ALL_OBJS:.o=.d)

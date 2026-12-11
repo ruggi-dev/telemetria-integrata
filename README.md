@@ -32,7 +32,7 @@ i programmi:
 
 ```bash
 sudo apt update
-sudo apt install build-essential libsnmp-dev libcurl4-openssl-dev libjson-c-dev
+sudo apt install build-essential pkg-config libsnmp-dev libcurl4-openssl-dev libjson-c-dev
 ```
 
 ## Compilazione
@@ -46,20 +46,47 @@ make
 Per eseguire i test:
 
 ```bash
-make test
-make test-telegram-dashboard
+make check                    # tutti i test
+make test                     # solo il daemon
+make test-telegram-dashboard  # solo la dashboard
 ```
 
-`make test` verifica il daemon; `make test-telegram-dashboard` verifica la
-dashboard. I test non interrogano la centralina reale: il timeout SNMP viene
+`make check` esegue entrambe le suite; `make test` verifica il daemon e
+`make test-telegram-dashboard` la dashboard. I test non interrogano la centralina reale: il timeout SNMP viene
 verificato con un socket UDP locale. Per il daemon e i test SNMP serve il MIB
 Huawei in `$HOME/MIB`; per il daemon si può scegliere un'altra directory con
 `-M`, mentre per i test si usa `ECC_MIB_DIR`.
 
-Il Makefile usa GCC con le opzioni `-std=gnu99 -Wall -Wextra -O2` e crea
-`build/fusionmodule-daemon` e `build/telegram-dashboard`. Per compilare solo
-il daemon, senza le librerie Telegram, usare `make fusionmodule-daemon`.
-Per ricompilare da zero:
+Il Makefile crea `build/fusionmodule-daemon` e `build/telegram-dashboard`.
+Per compilare solo il daemon, senza le librerie Telegram, usare
+`make fusionmodule-daemon`; per la sola dashboard `make telegram-dashboard`.
+
+Ogni sorgente viene compilato in un file oggetto in `build/obj/`. Le
+dipendenze dagli header sono generate in automatico (`-MMD -MP`), quindi dopo
+una modifica vengono ricompilati solo i file interessati. Le librerie esterne
+(Net-SNMP, libcurl, json-c) sono trovate con `pkg-config`, che deve essere
+installato.
+
+Entrambi i programmi usano le stesse opzioni:
+
+| Gruppo | Opzioni |
+|---|---|
+| Fisse del progetto | `-std=gnu99 -Iinclude -D_GNU_SOURCE` |
+| Warning | `-Wall -Wextra -Wformat -Werror=format-security` |
+| Hardening | `-fstack-protector-strong -fstack-clash-protection -fcf-protection` |
+| `CFLAGS` (predefinito) | `-O2 -g` |
+| `CPPFLAGS` (predefinito) | `-D_FORTIFY_SOURCE=3` |
+| `LDFLAGS` (predefinito) | `-Wl,-z,relro -Wl,-z,now` |
+
+`CC`, `CFLAGS`, `CPPFLAGS`, `LDFLAGS` e `LDLIBS` si possono sovrascrivere da
+riga di comando senza perdere le opzioni fisse, i warning e l'hardening:
+
+```bash
+make CFLAGS='-O0 -g'   # build per il debug
+make CC=clang          # altro compilatore
+```
+
+Per ricompilare da zero (`make clean` cancella l'intera cartella `build/`):
 
 ```bash
 make clean
@@ -96,8 +123,8 @@ proprio header `include/<modulo>.h`.
 I tipi condivisi sono in `include/monitor.h` (stato del ciclo, `monitor_t`),
 `include/alarms.h` (tracker allarmi), `include/options.h` (opzioni del
 programma) e `include/startup.h` (risorse aperte, `daemon_resources_t`).
-Il Makefile elenca i moduli in `MODULE_SRCS` e ricompila quando cambia un
-qualsiasi header in `include/`.
+Il Makefile elenca i moduli in `MODULE_SRCS`: un nuovo modulo del daemon va
+aggiunto a quella lista.
 
 ## Avvio
 
