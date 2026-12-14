@@ -286,9 +286,37 @@ dell'avvio non possono essere recuperati con questi OID. Lo storico nel CSV
 contiene solo le transizioni osservate durante quella raccolta, oltre agli
 allarmi attivi rilevati inizialmente; ogni avvio crea un nuovo CSV.
 
-Il ciclo ha cadenza nominale di un secondo per impostazione predefinita; se la
-richiesta SNMP è lenta può durare più a lungo. Il throughput usa il tempo monotono effettivamente
-trascorso. Per evitare doppi conteggi sono esclusi partizioni, dispositivi
+Il ciclo ha cadenza nominale di un secondo per impostazione predefinita. Il
+throughput usa il tempo monotono effettivamente trascorso.
+
+La centralina è letta da un **thread separato** (`src/snmp_reader.c`), che
+possiede la sessione SNMP e legge sensori a ogni intervallo e allarmi ogni
+`ALARM_POLL_SECONDS`. Il ciclo principale non attende la rete: a ogni campione
+usa l'ultima lettura pubblicata, quindi CPU e I/O locali restano regolari
+anche se la centralina è lenta o non risponde. La prima lettura avviene prima
+dell'avvio del thread, così il primo campione contiene già nomi e unità dei
+sensori. Una lettura nuova viene contata una sola volta per l'avviso di
+centralina non raggiungibile e per lo storico allarmi. All'arresto
+(`Ctrl+C` o `SIGTERM`) il thread viene fermato e atteso prima di chiudere la
+sessione SNMP.
+
+Se l'ultima lettura è più vecchia di 5 secondi (o di due intervalli più il
+timeout SNMP, se più lungo), i sensori del campione sono registrati come non
+disponibili con errore `dati SNMP non aggiornati da N s`; lo stato CPU si
+comporta quindi come con il sensore mancante. Nel file eventi, e quindi su
+Telegram, compare una sola volta `DATI NON AGGIORNATI` e, al ritorno di letture
+recenti, `DATI AGGIORNATI`.
+
+I test del thread si possono eseguire anche con ThreadSanitizer; su kernel
+recenti serve disattivare la randomizzazione degli indirizzi per il processo:
+
+```bash
+make build-tsan/test-fusionmodule BUILD_DIR=build-tsan HARDENING= \
+     CFLAGS='-O1 -g -fsanitize=thread' LDFLAGS='-fsanitize=thread'
+setarch "$(uname -m)" -R ./build-tsan/test-fusionmodule
+```
+
+Per il throughput, per evitare doppi conteggi sono esclusi partizioni, dispositivi
 loop/RAM e dispositivi a blocchi con dispositivi sottostanti; restano possibili
 limitazioni legate alla particolare topologia di storage. CPU e I/O sono del
 computer che esegue il programma, non dell'intero datacenter.

@@ -291,6 +291,128 @@ static void test_snmp_failure_alert(void)
 	fclose(events_file);
 }
 
+static double elapsed_since(const struct timespec *start)
+{
+	struct timespec now;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+	return seconds_between(start, &now);
+}
+
+/* Senza sessione ogni lettura fallisce subito: si verificano ciclo di vita e ritmo. */
+static void test_snmp_reader_lifecycle(void)
+{
+	snmp_client_close();
+	snmp_reader_t reader;
+	CHECK(snmp_reader_start(&reader, 1, 1) == 0);
+
+	fusion_module_metrics_t metrics;
+	int status = 0;
+	unsigned long seq = 0;
+	struct timespec read_time;
+	/* La prima lettura e sincrona: nomi dei sensori subito presenti. */
+	snmp_reader_copy_metrics(&reader, &metrics, &status, &seq, &read_time);
+	CHECK(seq >= 1);
+	CHECK(status == -1);
+	CHECK(metrics.sensors[0].oid != NULL && metrics.sensors[0].error[0] != '\0');
+
+	struct timespec pause = {1, 600000000L};
+	nanosleep(&pause, NULL);
+	unsigned long later = 0;
+	snmp_reader_copy_metrics(&reader, &metrics, &status, &later, &read_time);
+	CHECK(later > seq);
+
+	active_alarm_t alarms[SNMP_MAX_ACTIVE_ALARMS];
+	size_t count = 0;
+	int alarm_status = 0;
+	char error[SNMP_METRIC_ERROR_SIZE];
+	unsigned long alarm_seq = 0;
+	CHECK(snmp_reader_copy_alarms_if_new(&reader, &alarm_seq, alarms, &count, &alarm_status,
+					     error, sizeof(error)) == 1);
+	CHECK(alarm_status != 0);
+	unsigned long same = alarm_seq;
+	CHECK(snmp_reader_copy_alarms_if_new(&reader, &same, alarms, &count, &alarm_status,
+					     error, sizeof(error)) == 0 || same != alarm_seq);
+
+	/* L'arresto sveglia il thread in attesa: non aspetta l'intervallo. */
+	struct timespec stop_start;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &stop_start) == 0);
+	snmp_reader_stop(&reader);
+	CHECK(elapsed_since(&stop_start) < 0.5);
+	CHECK(reader.running == 0);
+	snmp_reader_stop(&reader);
+}
+
+/* Conta le righe del file eventi che contengono text. */
+static int count_lines(FILE *file, const char *text)
+{
+	CHECK(fseek(file, 0, SEEK_SET) == 0);
+	char line[1024];
+	int found = 0;
+	while (fgets(line, sizeof(line), file) != NULL) {
+		if (strstr(line, text) != NULL)
+			found++;
+	}
+	CHECK(fseek(file, 0, SEEK_END) == 0);
+	return found;
+}
+
+/* Lascia avanzare i contatori di /proc/stat, cosi il campione non viene saltato. */
+static int take_sample_after_pause(monitor_t *monitor)
+{
+	struct timespec pause = {0, 150000000L};
+	nanosleep(&pause, NULL);
+	return take_sample(monitor);
+}
+
+/* Snapshot pubblicato a mano: dato vecchio, avviso unico, poi rientro. */
+static void test_snmp_stale_snapshot(void)
+{
+	FILE *log_file = tmpfile();
+	FILE *csv = tmpfile();
+	FILE *events = tmpfile();
+	CHECK(log_file != NULL && csv != NULL && events != NULL);
+	daemon_log_t log = {.file = log_file};
+
+	snmp_reader_t reader;
+	memset(&reader, 0, sizeof(reader));
+	CHECK(pthread_mutex_init(&reader.lock, NULL) == 0);
+	initialize_metrics(&reader.shared.metrics, "");
+	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
+		reader.shared.metrics.sensors[i].error[0] = '\0';
+		reader.shared.metrics.sensors[i].value = 20.0;
+	}
+	reader.shared.metrics_status = 0;
+	reader.shared.metrics_seq = 1;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &reader.shared.metrics_time) == 0);
+	reader.shared.metrics_time.tv_sec -= 10;
+
+	monitor_t monitor = {.csv = csv, .events = events, .log = &log, .interval = 1,
+			     .cpu_state = CPU_LIMIT_UNKNOWN, .reader = &reader};
+	CHECK(prepare_monitor(&monitor) == EXIT_SUCCESS);
+
+	CHECK(take_sample_after_pause(&monitor) == EXIT_SUCCESS);
+	CHECK(take_sample_after_pause(&monitor) == EXIT_SUCCESS);
+	CHECK(count_lines(events, "| CENTRALINA | DATI NON AGGIORNATI |") == 1);
+	CHECK(count_lines(csv, "dati SNMP non aggiornati") > 0);
+	CHECK(monitor.snmp_stale_reported == 1);
+
+	/* Nuova lettura recente: rientro scritto una volta e contatori azzerati. */
+	pthread_mutex_lock(&reader.lock);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &reader.shared.metrics_time) == 0);
+	reader.shared.metrics_seq = 2;
+	pthread_mutex_unlock(&reader.lock);
+	CHECK(take_sample_after_pause(&monitor) == EXIT_SUCCESS);
+	CHECK(take_sample_after_pause(&monitor) == EXIT_SUCCESS);
+	CHECK(count_lines(events, "| CENTRALINA | DATI AGGIORNATI |") == 1);
+	CHECK(monitor.snmp_stale_reported == 0);
+	CHECK(monitor.snmp_failed_samples == 0);
+
+	pthread_mutex_destroy(&reader.lock);
+	fclose(log_file);
+	fclose(csv);
+	fclose(events);
+}
+
 static void test_cpu_state_logging(void)
 
 {
@@ -1055,6 +1177,8 @@ int main(void)
 	test_cpu_state_logging();
 	test_missing_sensor_policy();
 	test_snmp_failure_alert();
+	test_snmp_reader_lifecycle();
+	test_snmp_stale_snapshot();
 	test_parse_seconds();
 	test_csv_escaping();
 	test_snmp_values();
