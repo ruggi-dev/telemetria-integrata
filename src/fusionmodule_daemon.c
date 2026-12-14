@@ -168,8 +168,22 @@ int main(int argc, char **argv)
 		return finish_program(&resources, EXIT_FAILURE);
 	}
 
+	/* La sessione SNMP passa al thread lettore fino al suo arresto. */
+	snmp_reader_t snmp_reader;
+	int reader_status = snmp_reader_start(&snmp_reader, options.interval, ALARM_POLL_SECONDS);
+	if (reader_status != 0)
+	{
+		perror("Avvio thread lettore SNMP");
+		return finish_program(&resources, EXIT_FAILURE);
+	}
+	monitor.reader = &snmp_reader;
+
 	// loop di lettura
 	int sampling_status = run_sampling_loop(&monitor);
+
+	/* Il thread va fermato prima che release_resources chiuda la sessione SNMP. */
+	snmp_reader_stop(&snmp_reader);
+	monitor.reader = NULL;
 
 	int stop_status = log_stop_reason(&log, sampling_status);
 	return finish_program(&resources, stop_status);

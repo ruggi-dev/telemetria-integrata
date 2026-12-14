@@ -346,6 +346,12 @@ stato UPS, e i conteggi degli allarmi attivi; i valori
 non disponibili sono indicati come tali. I numeri sono arrotondati a due
 decimali; il CSV conserva la precisione originale.
 
+I messaggi sono in testo normale, una riga per valore
+(`etichetta: valore unità`), di circa 31 caratteri per restare su una riga
+anche sul telefono. Le etichette sono abbreviate
+(es. `Mandata 4121`, `UPS P.out 4118`, `Batt car. 4119`) e un valore assente è
+indicato come `n.d.`.
+
 Per compilare soltanto la dashboard e verificarne i test:
 
 ```bash

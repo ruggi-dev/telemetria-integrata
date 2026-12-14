@@ -30,6 +30,11 @@
 #include "options.h"
 #include "startup.h"
 #include "telegram_launcher.h"
+#include "snmp_reader.h"
+
+static int read_snmp_inputs(monitor_t *monitor, const char *timestamp,
+			    const struct timespec *now, fusion_module_metrics_t *metrics,
+			    int *snmp_status);
 
 /**
  * Legge gli allarmi dall'ECC800 se sono trascorsi ALARM_POLL_SECONDS dall'ultima
@@ -58,6 +63,20 @@ int update_alarms_if_due(monitor_t *monitor, const char *timestamp,
 	int alarm_status = snmp_client_read_alarms(updated, SNMP_MAX_ACTIVE_ALARMS,
 						   &updated_count, alarm_error,
 						   sizeof(alarm_error));
+	return apply_alarm_poll(monitor, timestamp, alarm_status, updated, updated_count,
+				alarm_error);
+}
+
+/**
+ * Registra l'esito di una lettura allarmi (diretta o dal thread lettore):
+ * cambiamenti, letture fallite e istante dell'ultima lettura.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+int apply_alarm_poll(monitor_t *monitor, const char *timestamp, int alarm_status,
+		     const active_alarm_t *updated, size_t updated_count,
+		     const char *alarm_error)
+{
+	alarm_tracker_t *tracker = &monitor->alarm_tracker;
 
 	if (alarm_status == 0) {
 		int record_status = record_alarm_changes(
@@ -306,14 +325,10 @@ int take_sample(monitor_t *monitor)
 	monitor->previous_time = current_time;
 
 	fusion_module_metrics_t metrics;
-	int snmp_status = snmp_client_read_metrics(&metrics);
-	int snmp_track_status = track_snmp_status(monitor, timestamp, snmp_status);
-	if (snmp_track_status != EXIT_SUCCESS) {
-		return EXIT_FAILURE;
-	}
-
-	int alarms_status = update_alarms_if_due(monitor, timestamp, &current_time);
-	if (alarms_status != EXIT_SUCCESS) {
+	int snmp_status = 0;
+	int inputs_status = read_snmp_inputs(monitor, timestamp, &current_time,
+					     &metrics, &snmp_status);
+	if (inputs_status != EXIT_SUCCESS) {
 		return EXIT_FAILURE;
 	}
 
@@ -335,6 +350,90 @@ int take_sample(monitor_t *monitor)
 		return EXIT_FAILURE;
 	}
 	monitor->consecutive_failures = 0;
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Eta oltre la quale lo snapshot SNMP e considerato vecchio: almeno
+ * SNMP_READER_STALE_SECONDS, ma mai meno di due intervalli di lettura.
+ */
+static double snmp_stale_limit(const monitor_t *monitor)
+{
+	double by_interval = 2.0 * monitor->interval + ECC_SNMP_DEFAULT_TIMEOUT_SECONDS;
+	return by_interval > SNMP_READER_STALE_SECONDS ? by_interval : SNMP_READER_STALE_SECONDS;
+}
+
+/**
+ * Segna tutti i sensori come non disponibili, mantenendo nomi e unita.
+ */
+static void mark_metrics_unavailable(fusion_module_metrics_t *metrics, const char *reason)
+{
+	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
+		snprintf(metrics->sensors[i].error, sizeof(metrics->sensors[i].error), "%s", reason);
+	}
+}
+
+/**
+ * Ottiene metriche e allarmi SNMP per il campione corrente.
+ * Senza thread lettore li legge subito; altrimenti usa l'ultimo snapshot,
+ * elabora solo le letture nuove e segnala una volta i dati non aggiornati.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
+ */
+static int read_snmp_inputs(monitor_t *monitor, const char *timestamp,
+			    const struct timespec *now, fusion_module_metrics_t *metrics,
+			    int *snmp_status)
+{
+	if (monitor->reader == NULL) {
+		*snmp_status = snmp_client_read_metrics(metrics);
+		if (track_snmp_status(monitor, timestamp, *snmp_status) != EXIT_SUCCESS) {
+			return EXIT_FAILURE;
+		}
+		return update_alarms_if_due(monitor, timestamp, now);
+	}
+
+	unsigned long seq = 0;
+	struct timespec read_time;
+	snmp_reader_copy_metrics(monitor->reader, metrics, snmp_status, &seq, &read_time);
+	if (seq != monitor->reader_metrics_seq) {
+		monitor->reader_metrics_seq = seq;
+		if (track_snmp_status(monitor, timestamp, *snmp_status) != EXIT_SUCCESS) {
+			return EXIT_FAILURE;
+		}
+	}
+
+	double age = seconds_between(&read_time, now);
+	if (age > snmp_stale_limit(monitor)) {
+		char reason[SNMP_METRIC_ERROR_SIZE];
+		snprintf(reason, sizeof(reason), "dati SNMP non aggiornati da %.0f s", age);
+		mark_metrics_unavailable(metrics, reason);
+		*snmp_status = -1;
+		if (!monitor->snmp_stale_reported) {
+			if (write_monitor_event(monitor, timestamp, "DATI NON AGGIORNATI",
+						reason) != EXIT_SUCCESS) {
+				return EXIT_FAILURE;
+			}
+			monitor->snmp_stale_reported = 1;
+		}
+	} else if (monitor->snmp_stale_reported) {
+		if (write_monitor_event(monitor, timestamp, "DATI AGGIORNATI",
+					"lettura SNMP di nuovo regolare") != EXIT_SUCCESS) {
+			return EXIT_FAILURE;
+		}
+		monitor->snmp_stale_reported = 0;
+	}
+
+	active_alarm_t alarms[SNMP_MAX_ACTIVE_ALARMS];
+	size_t alarm_count = 0;
+	int alarm_status = 0;
+	char alarm_error[SNMP_METRIC_ERROR_SIZE] = "";
+	int alarms_new = snmp_reader_copy_alarms_if_new(monitor->reader,
+							&monitor->reader_alarm_seq,
+							alarms, &alarm_count, &alarm_status,
+							alarm_error, sizeof(alarm_error));
+	if (alarms_new) {
+		return apply_alarm_poll(monitor, timestamp, alarm_status, alarms,
+					alarm_count, alarm_error);
+	}
 	return EXIT_SUCCESS;
 }
 

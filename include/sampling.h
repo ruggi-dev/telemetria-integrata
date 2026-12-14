@@ -6,6 +6,8 @@
 #include "daemon_log.h"
 
 int update_alarms_if_due(monitor_t *monitor, const char *timestamp, const struct timespec *now);
+int apply_alarm_poll(monitor_t *monitor, const char *timestamp, int alarm_status,
+		     const active_alarm_t *updated, size_t updated_count, const char *alarm_error);
 int read_system_counters(cpu_times_t *cpu, io_stats_t *io, struct timespec *sample_time);
 int schedule_first_sample(monitor_t *monitor);
 int finish_is_before_next_sample(const monitor_t *monitor);

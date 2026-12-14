@@ -7,6 +7,7 @@
 #include "daemon_log.h"
 #include "metrics.h"
 #include "fusion_thresholds.h"
+#include "snmp_reader.h"
 
 /* Tutto lo stato necessario al ciclo di campionamento. */
 typedef struct {
@@ -40,6 +41,14 @@ typedef struct {
 	unsigned int snmp_failed_samples;
 	/* Vero dopo l'avviso di centralina non raggiungibile, fino al ritorno della risposta. */
 	int snmp_alert_reported;
+
+	/* Thread lettore SNMP; NULL per leggere in modo sincrono nel ciclo. */
+	snmp_reader_t *reader;
+	/* Ultime sequenze dello snapshot gia elaborate. */
+	unsigned long reader_metrics_seq;
+	unsigned long reader_alarm_seq;
+	/* Vero dopo l'avviso di dati SNMP non aggiornati, fino al ritorno di dati recenti. */
+	int snmp_stale_reported;
 } monitor_t;
 
 /* Numero di campioni SNMP falliti di fila oltre il quale si registra l'avviso. */

@@ -124,6 +124,29 @@ static void test_invalid_csv_row(void)
 	CHECK(fclose(file) == 0);
 }
 
+/* Vero se una riga inizia con label seguita da spazio e contiene value. */
+static int has_row(const char *text, const char *label, const char *value)
+{
+	size_t label_length = strlen(label);
+	const char *line = text;
+	while (line != NULL && *line != '\0') {
+		const char *end = strchr(line, '\n');
+		size_t length = end != NULL ? (size_t)(end - line) : strlen(line);
+		if (length > label_length && strncmp(line, label, label_length) == 0 &&
+		    line[label_length] == ':') {
+			char row[256];
+			if (length < sizeof(row)) {
+				memcpy(row, line, length);
+				row[length] = '\0';
+				if (strstr(row + label_length, value) != NULL)
+					return 1;
+			}
+		}
+		line = end != NULL ? end + 1 : NULL;
+	}
+	return 0;
+}
+
 static void test_dashboard_format(void)
 {
 	FILE *file = tmpfile();
@@ -139,24 +162,37 @@ static void test_dashboard_format(void)
 	char text[DASHBOARD_SIZE];
 	CHECK(format_dashboard(text, sizeof(text), &sample) == 0);
 	CHECK(strstr(text, "Campione: 2026-01-02 03:04:05.123") != NULL);
-	CHECK(strstr(text, "CPU: 30.50 %") != NULL);
-	CHECK(strstr(text, "I/O dischi: 0.12 MB/s") != NULL);
-	CHECK(strstr(text, "Temperatura media aria di mandata (4121): 12.30 °C") != NULL);
-	CHECK(strstr(text, "Temperatura media aria di mandata (4122): non disponibile") != NULL);
-	CHECK(strstr(text, "Temperatura media corridoio freddo (4121): 12.30 °C") != NULL);
-	CHECK(strstr(text, "Carico relativo UPS (4118): 12.30 %") != NULL);
-	CHECK(strstr(text, "Contatto fumo: chiuso") != NULL);
-	CHECK(strstr(text, "Relè allarme DO1: NO") != NULL);
-	CHECK(strstr(text, "Modo alimentazione UPS (4118): bypass") != NULL);
-	CHECK(strstr(text, "Stato batterie UPS (4119): né carica né scarica") != NULL);
-	CHECK(strstr(text, "Tensione batterie (4118): 12.30 V") != NULL);
-	CHECK(strstr(text, "Potenza in uscita modulo DC (111): 12.30 raw/10") != NULL);
-	CHECK(strstr(text, "ALLARMI ATTIVI\n🔴 Critical: 1\n🟠 Major: 2\n🟡 Minor: 3") != NULL);
+	CHECK(strstr(text, "\nCPU: 30.50 %\n") != NULL);
+	CHECK(has_row(text, "I/O dischi", "0.12 MB/s"));
+	CHECK(has_row(text, "Mandata 4121", "12.30 °C"));
+	CHECK(has_row(text, "Mandata 4122", "n.d."));
+	CHECK(has_row(text, "Corr.fr. 4121", "12.30 °C"));
+	CHECK(has_row(text, "UPS carico 4118", "12.30 %"));
+	CHECK(has_row(text, "Fumo", "chiuso"));
+	CHECK(has_row(text, "Relè DO1", "NO"));
+	CHECK(has_row(text, "UPS modo 4118", "bypass"));
+	CHECK(has_row(text, "Batt stato 4119", "attesa"));
+	CHECK(has_row(text, "Batt V 4118", "12.30 V"));
+	CHECK(has_row(text, "Modulo DC 111", "12.30 raw/10"));
+	CHECK(strstr(text, "🚨 ALLARMI ATTIVI\n") != NULL);
+	CHECK(has_row(text, "Critical", "1"));
+	CHECK(has_row(text, "Major", "2"));
+	CHECK(has_row(text, "Minor", "3"));
+	/* Nessuna riga oltre 31 caratteri, tranne la riga del campione. */
+	for (const char *line = text; line != NULL && *line != '\0';) {
+		const char *end = strchr(line, '\n');
+		size_t width = 0;
+		for (const char *p = line; p < (end != NULL ? end : line + strlen(line)); p++)
+			if (((unsigned char)*p & 0xC0) != 0x80)
+				width++;
+		CHECK(width <= 31 || strncmp(line, "Campione:", 9) == 0);
+		line = end != NULL ? end + 1 : NULL;
+	}
 	char *temperatures = strstr(text, "🌡 TEMPERATURE\n");
-	char *environment = strstr(text, "Temperatura sensore ambiente (4124):");
+	char *environment = strstr(text, "Ambiente 4124");
 	char *power = strstr(text, "⚡ ALIMENTAZIONE\n");
-	char *psu = strstr(text, "Potenza in ingresso PSU (4121):");
-	char *ups = strstr(text, "Potenza attiva in uscita UPS (4118):");
+	char *psu = strstr(text, "PSU 4121");
+	char *ups = strstr(text, "UPS P.out 4118");
 	CHECK(temperatures != NULL && environment != NULL && power != NULL);
 	CHECK(psu != NULL && ups != NULL);
 	CHECK(temperatures < environment && environment < power);
@@ -165,24 +201,24 @@ static void test_dashboard_format(void)
 		CHECK(strstr(text, sensor_labels[i]) != NULL);
 	sample.values[FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT + ALARM_CRITICAL].available = 0;
 	CHECK(format_dashboard(text, sizeof(text), &sample) == 0);
-	CHECK(strstr(text, "🔴 Critical: non disponibile") != NULL);
+	CHECK(has_row(text, "Critical", "n.d."));
 	CHECK(format_live_view(text, sizeof(text), VIEW_TEMPERATURE, &sample, 1) == 0);
 	CHECK(strstr(text, "Campione: 2026-01-02 03:04:05.123") != NULL);
-	CHECK(strstr(text, "Temperatura media aria di mandata (4122): non disponibile") != NULL);
-	CHECK(strstr(text, "Temperatura sensore ambiente (4124):") != NULL);
-	CHECK(strstr(text, "Potenza in ingresso PSU") == NULL);
+	CHECK(has_row(text, "Mandata 4122", "n.d."));
+	CHECK(strstr(text, "Ambiente 4124") != NULL);
+	CHECK(strstr(text, "PSU 4121") == NULL);
 	CHECK(format_live_view(text, sizeof(text), VIEW_POWER, &sample, 1) == 0);
-	CHECK(strstr(text, "Potenza in ingresso PSU (4121):") != NULL);
-	CHECK(strstr(text, "Potenza attiva in uscita UPS (4118):") != NULL);
-	CHECK(strstr(text, "Temperatura media aria di mandata") == NULL);
+	CHECK(strstr(text, "PSU 4121") != NULL);
+	CHECK(strstr(text, "UPS P.out 4118") != NULL);
+	CHECK(strstr(text, "Mandata") == NULL);
 	CHECK(format_live_view(text, sizeof(text), VIEW_SECURITY, &sample, 1) == 0);
-	CHECK(strstr(text, "Contatto perdite d'acqua: chiuso") != NULL);
-	CHECK(strstr(text, "Comunicazione UPS (4118): anomala") != NULL);
-	CHECK(strstr(text, "Temperatura media aria di mandata") == NULL);
+	CHECK(has_row(text, "Acqua", "chiuso"));
+	CHECK(has_row(text, "UPS comm 4118", "anomala"));
+	CHECK(strstr(text, "Mandata") == NULL);
 	CHECK(format_live_view(text, sizeof(text), VIEW_SYSTEM, &sample, 1) == 0);
-	CHECK(strstr(text, "CPU: 30.50 %") != NULL);
-	CHECK(strstr(text, "I/O dischi: 0.12 MB/s") != NULL);
-	CHECK(strstr(text, "Temperatura media aria di mandata") == NULL);
+	CHECK(has_row(text, "CPU", "30.50 %"));
+	CHECK(has_row(text, "I/O dischi", "0.12 MB/s"));
+	CHECK(strstr(text, "Mandata") == NULL);
 	CHECK(format_live_view(text, sizeof(text), VIEW_TEMPERATURE, &sample, 0) == 0);
 	CHECK(strstr(text, "Campione non ancora disponibile") != NULL);
 	char short_text[16];
@@ -224,14 +260,14 @@ static void test_alarm_presentation(void)
 	char text[DASHBOARD_SIZE];
 	CHECK(format_alarm_entry(text, sizeof(text), fields) == 0);
 	CHECK(strstr(text, "🔴 NUOVO · Critical · #7\nA | B <test> & \"quoted\"") != NULL);
-	CHECK(strstr(text, "Inizio ECC800: 2026-11-25 17:51:15\nPosizione: 2") != NULL);
+	CHECK(strstr(text, "Inizio: 2026-11-25 17:51:15\nPosiz.: 2") != NULL);
 	char short_text[16];
 	CHECK(format_alarm_entry(short_text, sizeof(short_text), fields) == -1);
 	char unknown[] = "#8 | Altro | evento";
 	fields[CSV_VALUE] = unknown;
 	CHECK(format_alarm_entry(text, sizeof(text), fields) == 0);
 	CHECK(strstr(text, "⚪ NUOVO · Altro · #8") != NULL);
-	CHECK(strstr(text, "Inizio ECC800: non disponibile\nRilevato: 2026-11-30 16:00:00") != NULL);
+	CHECK(strstr(text, "Inizio: n.d.\nRilevato: 2026-11-30 16:00:00") != NULL);
 }
 
 static void serve_test_request(int listener, int editing, const char *expected_text);
@@ -262,11 +298,11 @@ static void test_legacy_alarm_notifications(void)
 		    "Inizio ECC800: 2026-11-25 23:21:09 | RIENTRATO | Major | #46160 | porta | posizione 1 | Rientro rilevato: 2026-11-30 17:00:00\n", events) != EOF);
 	CHECK(fseek(events, 0, SEEK_SET) == 0);
 	const char *expected[] = {
-		"🟡 NUOVO · Minor · #46136\nAbnormal bypass voltage(ID:0010-1)\nInizio ECC800: 2026-11-25 17:51:15\nPosizione: 0",
-		"🟠 NUOVO · Major · #46160\nIllegal open door\nInizio ECC800: 2026-11-25 23:21:09\nPosizione: 1",
-		"🟠 NUOVO · Major · #46166\nDoor open time-out\nInizio ECC800: 2026-11-26 15:43:14\nPosizione: 1",
-		"🔵 NUOVO · Warning · #46167\nevento recente\nInizio ECC800: 2026-11-27 12:00:00\nPosizione: 1",
-		"🟢 RIENTRATO · Major · #46160\nporta\nInizio ECC800: 2026-11-25 23:21:09\nPosizione: 1\nRientro rilevato: 2026-11-30 17:00:00"
+		"🟡 NUOVO · Minor · #46136\nAbnormal bypass voltage(ID:0010-1)\nInizio: 2026-11-25 17:51:15\nPosiz.: 0",
+		"🟠 NUOVO · Major · #46160\nIllegal open door\nInizio: 2026-11-25 23:21:09\nPosiz.: 1",
+		"🟠 NUOVO · Major · #46166\nDoor open time-out\nInizio: 2026-11-26 15:43:14\nPosiz.: 1",
+		"🔵 NUOVO · Warning · #46167\nevento recente\nInizio: 2026-11-27 12:00:00\nPosiz.: 1",
+		"🟢 RIENTRATO · Major · #46160\nporta\nInizio: 2026-11-25 23:21:09\nPosiz.: 1\nRientro: 2026-11-30 17:00:00"
 	};
 	char text[DASHBOARD_SIZE];
 	for (size_t i = 0; i < 5; i++) {
@@ -290,9 +326,9 @@ static void test_monitor_event_notifications(void)
 	CHECK(fseek(events, 0, SEEK_SET) == 0);
 	char text[DASHBOARD_SIZE];
 	CHECK(read_alarm_event(events, "", text, sizeof(text)) == 1);
-	CHECK(strcmp(text, "Centralina ECC800: NON RAGGIUNGIBILE - campioni senza risposta: 5 (ora 2026-12-14 10:00:00)") == 0);
+	CHECK(strcmp(text, "🔌 ECC800 NON RAGGIUNGIBILE\ncampioni senza risposta: 5\nOra: 2026-12-14 10:00:00") == 0);
 	CHECK(read_alarm_event(events, "", text, sizeof(text)) == 1);
-	CHECK(strcmp(text, "Centralina ECC800: RAGGIUNGIBILE - dopo 5 campioni senza risposta (ora 2026-12-14 10:00:09)") == 0);
+	CHECK(strcmp(text, "🔌 ECC800 RAGGIUNGIBILE\ndopo 5 campioni senza risposta\nOra: 2026-12-14 10:00:09") == 0);
 	CHECK(read_alarm_event(events, "", text, sizeof(text)) == -1);
 	CHECK(fclose(events) == 0);
 }
@@ -325,12 +361,12 @@ static void test_alarm_history_command(void)
 	CHECK(strstr(history, "evento-03") != NULL);
 	CHECK(strstr(history, "evento-12") != NULL);
 	CHECK(strstr(history, "evento-02") == NULL);
-	CHECK(strstr(history, "🟠 NUOVO · Major · #46003\nevento-03\nInizio ECC800: non disponibile") != NULL);
-	CHECK(strstr(history, "🟡 NUOVO · Minor · #46136\nevento-10\nInizio ECC800: 2026-11-25 17:51:15") != NULL);
-	CHECK(strstr(history, "🟠 NUOVO · Major · #46160\nevento-11\nInizio ECC800: 2026-11-25 23:21:09") != NULL);
+	CHECK(strstr(history, "🟠 NUOVO · Major · #46003\nevento-03\nInizio: n.d.") != NULL);
+	CHECK(strstr(history, "🟡 NUOVO · Minor · #46136\nevento-10\nInizio: 2026-11-25 17:51:15") != NULL);
+	CHECK(strstr(history, "🟠 NUOVO · Major · #46160\nevento-11\nInizio: 2026-11-25 23:21:09") != NULL);
 	CHECK(strstr(history, "rilevato: 2026-11-30 16:00:00") == NULL);
-	CHECK(strstr(history, "🟢 RIENTRATO · Major · #46166\nevento-12\nInizio ECC800: 2026-11-26 15:43:14") != NULL);
-	CHECK(strstr(history, "Rientro rilevato: 2026-11-30 16:01:00") != NULL);
+	CHECK(strstr(history, "🟢 RIENTRATO · Major · #46166\nevento-12\nInizio: 2026-11-26 15:43:14") != NULL);
+	CHECK(strstr(history, "Rientro: 2026-11-30 16:01:00") != NULL);
 	CHECK(is_command("/allarmi", "/allarmi"));
 	CHECK(is_command("/allarmi@monitor_bot", "/allarmi"));
 	CHECK(!is_command("/allarmissimo", "/allarmi"));
@@ -341,7 +377,7 @@ static void test_alarm_history_command(void)
 	CHECK(child >= 0);
 	if (child == 0) {
 		alarm(15);
-		serve_test_request(listener, 0, "Inizio ECC800: 2026-11-26 15:43:14");
+		serve_test_request(listener, 0, "Inizio: 2026-11-26 15:43:14");
 		close(listener);
 		_exit(0);
 	}
@@ -1024,7 +1060,7 @@ static void test_dashboard_lifecycle(void)
 	CHECK(fputs("second | NUOVO | Critical | #46136 | Test alarm | posizione 0\n",
 		    events_writer) != EOF);
 	CHECK(fflush(events_writer) == 0);
-	serve_test_request(listener, 0, "Inizio ECC800: 2026-01-01 01:02:03");
+	serve_test_request(listener, 0, "Inizio: 2026-01-01 01:02:03");
 	serve_temperature_command(listener);
 	serve_test_request(listener, 0, "Campione: second\n\n🌡 TEMPERATURE");
 	write_sample(writer, "third", 0);

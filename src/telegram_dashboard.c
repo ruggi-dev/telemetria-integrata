@@ -32,13 +32,13 @@
 
 static const char command_help[] =
 	"📋 Comandi disponibili:\n"
-	"/temperatura - temperature aggiornate\n"
-	"/alimentazione - alimentazione aggiornata\n"
-	"/sicurezza - sicurezza e stato UPS aggiornati\n"
-	"/sistema - CPU e I/O aggiornati\n"
-	"/allarmi - ultimi eventi di allarme\n"
-	"/dashboard - ultimo campione completo\n"
-	"/aiuto - mostra i comandi";
+	"/temperatura - temperature\n"
+	"/alimentazione - alimentazione\n"
+	"/sicurezza - sicurezza e UPS\n"
+	"/sistema - CPU e I/O\n"
+	"/allarmi - ultimi allarmi\n"
+	"/dashboard - campione completo\n"
+	"/aiuto - questo elenco";
 
 enum {
 	CSV_TIMESTAMP,
@@ -93,46 +93,47 @@ static const char *sensor_oids[] = {
 #undef SENSOR_OID
 };
 
+/* Etichette brevi (max 15 caratteri) per le righe a colonne fisse dei messaggi. */
 static const char *sensor_labels[] = {
-	"Temperatura media aria di mandata (4121)", "Temperatura media aria di mandata (4122)",
-	"Temperatura media aria di ritorno (4121)", "Temperatura media aria di ritorno (4122)",
-	"Temperatura media corridoio freddo (4121)", "Temperatura media corridoio freddo (4122)",
-	"Potenza in ingresso PSU (4121)", "Potenza in ingresso PSU (4122)",
-	"Temperatura sensore ambiente (4123)", "Temperatura sensore ambiente (4124)",
-	"Umidità sensore ambiente (4123)", "Umidità sensore ambiente (4124)",
-	"Soglia minima umidità (4123)", "Soglia minima umidità (4124)",
-	"Potenza attiva in uscita UPS (4118)", "Potenza attiva in uscita UPS (4119)",
-	"Carico relativo UPS (4118)", "Carico relativo UPS (4119)",
-	"Potenza in uscita modulo DC (111)",
-	"Contatto fumo", "Contatto perdite d'acqua", "Uscita digitale ECC", "Relè allarme DO1",
-	"Relè allarme DO2",
-	"Comunicazione UPS (4118)", "Comunicazione UPS (4119)",
-	"Modo alimentazione UPS (4118)", "Modo alimentazione UPS (4119)",
-	"Avvio UPS (4118)", "Avvio UPS (4119)",
-	"Parallelo UPS (4118)", "Parallelo UPS (4119)",
-	"Temperatura interna UPS (4118)", "Temperatura interna UPS (4119)",
-	"Tensione ingresso UPS (4118)", "Tensione ingresso UPS (4119)",
-	"Frequenza ingresso UPS (4118)", "Frequenza ingresso UPS (4119)",
-	"Tensione bypass UPS (4118)", "Tensione bypass UPS (4119)",
-	"Tensione uscita UPS (4118)", "Tensione uscita UPS (4119)",
-	"Stato batterie UPS (4118)", "Stato batterie UPS (4119)",
-	"Carica residua batterie (4118)", "Carica residua batterie (4119)",
-	"Tensione batterie (4118)", "Tensione batterie (4119)",
-	"Corrente batterie (4118)", "Corrente batterie (4119)"
+	"Mandata 4121", "Mandata 4122",
+	"Ritorno 4121", "Ritorno 4122",
+	"Corr.fr. 4121", "Corr.fr. 4122",
+	"PSU 4121", "PSU 4122",
+	"Ambiente 4123", "Ambiente 4124",
+	"Umidità 4123", "Umidità 4124",
+	"Umid.min 4123", "Umid.min 4124",
+	"UPS P.out 4118", "UPS P.out 4119",
+	"UPS carico 4118", "UPS carico 4119",
+	"Modulo DC 111",
+	"Fumo", "Acqua", "Uscita DO ECC", "Relè DO1",
+	"Relè DO2",
+	"UPS comm 4118", "UPS comm 4119",
+	"UPS modo 4118", "UPS modo 4119",
+	"UPS avvio 4118", "UPS avvio 4119",
+	"UPS parall 4118", "UPS parall 4119",
+	"UPS temp 4118", "UPS temp 4119",
+	"UPS V.in 4118", "UPS V.in 4119",
+	"UPS Hz.in 4118", "UPS Hz.in 4119",
+	"UPS V.byp 4118", "UPS V.byp 4119",
+	"UPS V.out 4118", "UPS V.out 4119",
+	"Batt stato 4118", "Batt stato 4119",
+	"Batt car. 4118", "Batt car. 4119",
+	"Batt V 4118", "Batt V 4119",
+	"Batt A 4118", "Batt A 4119"
 };
 
-// Nomi dei valori enumerati del MIB, indicizzati dal codice meno 1 (255 = sconosciuto).
+// Nomi brevi (max 8 caratteri) dei valori enumerati del MIB, indicizzati dal codice meno 1.
 static const char *const open_closed_names[] = {"aperto", "chiuso"};
 static const char *const relay_names[] = {"NC", "NO"};
 static const char *const comm_names[] = {"normale", "anomala"};
 static const char *const power_mode_names[] = {
-	"nessuna alimentazione", "bypass", "rete", "batteria", "rete (eco)", "batteria (eco)"
+	"nessuna", "bypass", "rete", "batteria", "rete eco", "batt.eco"
 };
-static const char *const startup_names[] = {"spento", "in avvio", "avvio fallito", "avviato"};
-static const char *const parallel_names[] = {"singolo", "parallelo"};
+static const char *const startup_names[] = {"spento", "avvio", "fallito", "avviato"};
+static const char *const parallel_names[] = {"singolo", "parall."};
 static const char *const battery_names[] = {
-	"non connesse", "né carica né scarica", "ibernazione", "carica di mantenimento",
-	"carica di equalizzazione", "in scarica"
+	"no conn.", "attesa", "ibernaz.", "manten.",
+	"equaliz.", "scarica"
 };
 
 typedef struct {
@@ -630,6 +631,31 @@ static int append_text(char *buffer, size_t size, size_t *used, const char *form
 }
 
 /**
+ * Aggiunge una riga "etichetta: valore unita" in testo normale.
+ * @return 0 se la riga e stata aggiunta, -1 se lo spazio non e sufficiente.
+ */
+static int append_row(char *buffer, size_t size, size_t *used, const char *label,
+		      const char *value, const char *unit)
+{
+	if (append_text(buffer, size, used, "%s: %s", label, value) != 0)
+	{
+		return -1;
+	}
+	if (unit != NULL && unit[0] != '\0' && append_text(buffer, size, used, " %s", unit) != 0)
+	{
+		return -1;
+	}
+	return append_text(buffer, size, used, "\n");
+}
+
+/** Aggiunge il titolo di una sezione. */
+static int append_section(char *buffer, size_t size, size_t *used, const char *title)
+{
+	return append_text(buffer, size, used, "%s\n", title);
+}
+
+
+/**
  * Formatta un evento di allarme con gravità, descrizione e orari disponibili.
  * @param buffer Buffer che riceve il testo dell'evento.
  * @param size Capacità del buffer.
@@ -646,7 +672,7 @@ static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS
 		time_marker = match;
 	}
 	int is_returned = strcmp(fields[CSV_METRIC], "RIENTRATO") == 0;
-	const char *start = "non disponibile";
+	const char *start = "n.d.";
 	const char *description_end = fields[CSV_VALUE] + strlen(fields[CSV_VALUE]);
 	if (time_marker != NULL)
 	{
@@ -669,7 +695,7 @@ static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS
 		}
 		if (*start == '\0')
 		{
-			start = "non disponibile";
+			start = "n.d.";
 		}
 	}
 	char description[ALARM_HISTORY_ENTRY_SIZE];
@@ -757,13 +783,13 @@ static int format_alarm_entry(char *buffer, size_t size, char *fields[CSV_FIELDS
 	    append_text(buffer, size, &used, "%s %s", indicator, fields[CSV_METRIC]) != 0 ||
 	    (level != NULL && append_text(buffer, size, &used, " · %s", level) != 0) ||
 	    (index != NULL && append_text(buffer, size, &used, " · %s", index) != 0) ||
-	    append_text(buffer, size, &used, "\n%s\nInizio ECC800: %s", text, start) != 0 ||
+	    append_text(buffer, size, &used, "\n%s\n%s: %s", text, "Inizio", start) != 0 ||
 	    (position != NULL &&
-	     append_text(buffer, size, &used, "\nPosizione: %s", position) != 0) ||
-	    (is_returned && append_text(buffer, size, &used, "\nRientro rilevato: %s",
+	     append_text(buffer, size, &used, "\n%s: %s", "Posiz.", position) != 0) ||
+	    (is_returned && append_text(buffer, size, &used, "\n%s: %s", "Rientro",
 					fields[CSV_TIMESTAMP]) != 0) ||
 	    (!is_returned && time_marker == NULL &&
-	     append_text(buffer, size, &used, "\nRilevato: %s", fields[CSV_TIMESTAMP]) != 0);
+	     append_text(buffer, size, &used, "\n%s: %s", "Rilevato", fields[CSV_TIMESTAMP]) != 0);
 	if (formatting_failed)
 	{
 		return -1;
@@ -899,11 +925,12 @@ static int append_value(char *buffer, size_t size, size_t *used, const char *lab
 {
 	if (!value->available)
 	{
-		return append_text(buffer, size, used, "%s: non disponibile\n", label);
+		return append_row(buffer, size, used, label, "n.d.", "");
 	}
 	const char *unit = strcmp(value->unit, "C") == 0 ? "°C" : value->unit;
-	return append_text(buffer, size, used, "%s: %.2f %s\n", label, strtod(value->value, NULL),
-			   unit);
+	char number[32];
+	snprintf(number, sizeof(number), "%.2f", strtod(value->value, NULL));
+	return append_row(buffer, size, used, label, number, unit);
 }
 
 /**
@@ -927,7 +954,7 @@ static int append_state(char *buffer, size_t size, size_t *used, size_t sensor,
 			name = group->names[code - 1];
 		}
 	}
-	return append_text(buffer, size, used, "%s: %s\n", sensor_labels[sensor], name);
+	return append_row(buffer, size, used, sensor_labels[sensor], name, "");
 }
 
 /**
@@ -973,7 +1000,7 @@ static int append_sensors(char *buffer, size_t size, size_t *used, const dashboa
  */
 static int append_system(char *buffer, size_t size, size_t *used, const dashboard_sample_t *sample)
 {
-	int formatting_failed = append_text(buffer, size, used, "🖥 SISTEMA LOCALE\n") != 0 ||
+	int formatting_failed = append_section(buffer, size, used, "🖥 SISTEMA LOCALE") != 0 ||
 	    append_value(buffer, size, used, "CPU", &sample->values[SYSTEM_CPU]) != 0 ||
 	    append_value(buffer, size, used, "I/O dischi", &sample->values[SYSTEM_IO]) != 0;
 	if (formatting_failed)
@@ -994,7 +1021,7 @@ static int append_system(char *buffer, size_t size, size_t *used, const dashboar
 static int append_temperatures(char *buffer, size_t size, size_t *used,
 			       const dashboard_sample_t *sample)
 {
-	int formatting_failed = append_text(buffer, size, used, "🌡 TEMPERATURE\n") != 0 ||
+	int formatting_failed = append_section(buffer, size, used, "🌡 TEMPERATURE") != 0 ||
 	    append_sensors(buffer, size, used, sample, 0, SENSOR_PSU_START) != 0 ||
 	    append_sensors(buffer, size, used, sample, SENSOR_ENVIRONMENT_START,
 			   SENSOR_UPS_START) != 0 ||
@@ -1017,7 +1044,7 @@ static int append_temperatures(char *buffer, size_t size, size_t *used,
  */
 static int append_power(char *buffer, size_t size, size_t *used, const dashboard_sample_t *sample)
 {
-	int formatting_failed = append_text(buffer, size, used, "⚡ ALIMENTAZIONE\n") != 0 ||
+	int formatting_failed = append_section(buffer, size, used, "⚡ ALIMENTAZIONE") != 0 ||
 	    append_sensors(buffer, size, used, sample, SENSOR_PSU_START,
 			   SENSOR_ENVIRONMENT_START) != 0 ||
 	    append_sensors(buffer, size, used, sample, SENSOR_UPS_START,
@@ -1042,7 +1069,7 @@ static int append_power(char *buffer, size_t size, size_t *used, const dashboard
 static int append_security(char *buffer, size_t size, size_t *used,
 			   const dashboard_sample_t *sample)
 {
-	int formatting_failed = append_text(buffer, size, used, "🛡 SICUREZZA E STATO UPS\n") != 0 ||
+	int formatting_failed = append_section(buffer, size, used, "🛡 SICUREZZA E UPS") != 0 ||
 	    append_sensors(buffer, size, used, sample, SENSOR_SECURITY_START,
 			   SENSOR_UPS_TEMPERATURE_START) != 0;
 	if (formatting_failed)
@@ -1066,9 +1093,11 @@ static int append_alarm_count(char *buffer, size_t size, size_t *used, const cha
 {
 	if (!value->available)
 	{
-		return append_text(buffer, size, used, "%s: non disponibile\n", label);
+		return append_row(buffer, size, used, label, "n.d.", "");
 	}
-	return append_text(buffer, size, used, "%s: %.0f\n", label, strtod(value->value, NULL));
+	char number[32];
+	snprintf(number, sizeof(number), "%.0f", strtod(value->value, NULL));
+	return append_row(buffer, size, used, label, number, "");
 }
 
 /**
@@ -1096,12 +1125,13 @@ static int format_dashboard(char *buffer, size_t size, const dashboard_sample_t 
 		return -1;
 	}
 	size_t alarms = FUSION_SENSOR_COUNT + SYSTEM_METRIC_COUNT;
-	formatting_failed = append_text(buffer, size, &used, "\n🚨 ALLARMI ATTIVI\n") != 0 ||
-	    append_alarm_count(buffer, size, &used, "🔴 Critical",
+	formatting_failed = append_text(buffer, size, &used, "\n") != 0 ||
+	    append_section(buffer, size, &used, "🚨 ALLARMI ATTIVI") != 0 ||
+	    append_alarm_count(buffer, size, &used, "Critical",
 			       &sample->values[alarms + ALARM_CRITICAL]) != 0 ||
-	    append_alarm_count(buffer, size, &used, "🟠 Major",
+	    append_alarm_count(buffer, size, &used, "Major",
 			       &sample->values[alarms + ALARM_MAJOR]) != 0 ||
-	    append_alarm_count(buffer, size, &used, "🟡 Minor",
+	    append_alarm_count(buffer, size, &used, "Minor",
 			       &sample->values[alarms + ALARM_MINOR]) != 0;
 	if (formatting_failed)
 	{
@@ -2260,9 +2290,9 @@ static int format_monitor_event(const char *line, char *text, size_t size)
 	{
 		return -1;
 	}
-	int written = snprintf(text, size, "Centralina ECC800: %.*s - %s (ora %.*s)",
+	int written = snprintf(text, size, "🔌 ECC800 %.*s\n%s\n%s: %.*s",
 			       (int)(third - (second + 3)), second + 3,
-			       third + 3,
+			       third + 3, "Ora",
 			       (int)(first - body), body);
 	if (written < 0 || (size_t)written >= size)
 	{

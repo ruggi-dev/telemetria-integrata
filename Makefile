@@ -12,7 +12,7 @@ CPPFLAGS ?= -D_FORTIFY_SOURCE=3
 LDFLAGS  ?= -Wl,-z,relro -Wl,-z,now
 
 # Opzioni fisse del progetto (non sovrascritte da CFLAGS/CPPFLAGS esterni).
-ALL_CFLAGS   = -std=gnu99 $(WARNINGS) $(HARDENING) $(CFLAGS)
+ALL_CFLAGS   = -std=gnu99 -pthread $(WARNINGS) $(HARDENING) $(CFLAGS)
 ALL_CPPFLAGS = -Iinclude -D_GNU_SOURCE -MMD -MP $(CPPFLAGS)
 
 # Librerie esterne tramite pkg-config.
@@ -32,7 +32,7 @@ TELEGRAM_TEST_TARGET = $(BUILD_DIR)/test-telegram-dashboard
 # Moduli del daemon, condivisi con il test.
 MODULE_SRCS = src/signals.c src/time_utils.c src/alarms.c src/csv_writer.c \
               src/cpu_throttle.c src/sampling.c src/options.c src/startup.c \
-              src/telegram_launcher.c
+              src/telegram_launcher.c src/snmp_reader.c
 COMMON_SRCS = src/cli.c src/metrics.c src/daemon_log.c src/snmp_oid.c
 LIB_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(MODULE_SRCS) $(COMMON_SRCS))
 
