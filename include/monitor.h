@@ -35,7 +35,15 @@ typedef struct {
 
 	/* Campioni consecutivi senza temperatura del sensore; azzerato quando torna valida. */
 	unsigned int sensor_missing_samples;
+
+	/* Letture SNMP fallite di fila; azzerato al primo successo. */
+	unsigned int snmp_failed_samples;
+	/* Vero dopo l'avviso di centralina non raggiungibile, fino al ritorno della risposta. */
+	int snmp_alert_reported;
 } monitor_t;
+
+/* Numero di campioni SNMP falliti di fila oltre il quale si registra l'avviso. */
+#define SNMP_FAILURE_ALERT_SAMPLES 5
 
 /* Numero di campioni saltati di seguito oltre il quale il daemon si arresta. */
 #define MAX_CONSECUTIVE_SAMPLE_FAILURES 10

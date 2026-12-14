@@ -16,6 +16,8 @@ non viene più usato per la limitazione della CPU.
 - Lettura SNMPv3 di 50 sensori ECC800 (temperature, potenze, umidità,
   sicurezza fisica, stato di UPS e batterie) e degli allarmi attivi.
 - Registrazione dei campioni e delle transizioni di allarme in CSV e log.
+- Avviso quando la centralina non risponde per diversi campioni di fila, con
+  rientro, inviato anche su Telegram.
 - Dashboard Telegram opzionale, con viste per categoria (temperature,
   alimentazione, sicurezza e stato UPS, sistema), storico degli allarmi e
   notifiche di apertura e rientro.
@@ -322,6 +324,12 @@ il CSV la identifica come `raw/10`, senza assumere che sia W. Nessuna di
 queste potenze rappresenta necessariamente il consumo totale del datacenter.
 Se SNMP non risponde o un OID non è disponibile, il valore è vuoto e l'errore
 è registrato nel CSV e nel log; la raccolta delle metriche locali continua.
+Se la centralina non risponde per `SNMP_FAILURE_ALERT_SAMPLES` letture di
+fila (5 per impostazione predefinita), il log scrive un avviso
+`ALLARME: centralina non raggiungibile`, una sola volta. Quando risponde
+di nuovo il log registra il rientro. Lo stesso avviso e il rientro vanno nel
+file eventi `*.alarms.log`, e da lì la dashboard Telegram li invia come
+`Centralina ECC800: NON RAGGIUNGIBILE` e `Centralina ECC800: RAGGIUNGIBILE`.
 Un errore di configurazione iniziale, lettura locale o scrittura termina invece
 il programma con errore.
 
@@ -330,7 +338,8 @@ il programma con errore.
 La dashboard e un programma C separato: legge il CSV mentre il daemon lo
 scrive e aggiorna un unico messaggio Telegram con l'ultimo campione completo;
 inoltre invia un messaggio Telegram per ogni nuova transizione nel log
-`*.alarms.log` (sia apertura sia rientro).
+`*.alarms.log` (sia apertura sia rientro) e per gli avvisi di centralina non
+raggiungibile e di rientro.
 Il daemon continua a funzionare e salvare i dati senza dipendere da Telegram.
 La dashboard mostra CPU e I/O locali, temperature, alimentazione, sicurezza e
 stato UPS, e i conteggi degli allarmi attivi; i valori
@@ -452,8 +461,8 @@ daemon crea un nuovo CSV, riavviarla indicando il nuovo percorso.
 
 L'uso della dashboard invia le metriche, i timestamp e i testi degli allarmi
 ai server Telegram. Verificare che cio sia consentito per i dati monitorati.
-Non implementa allerte a soglia, controllo cgroups v2 o power-capping basato
-sugli allarmi.
+Non implementa allerte a soglia sulle metriche, controllo cgroups v2 o
+power-capping basato sugli allarmi.
 In `include/fusion_thresholds.h` sono definite quattro fasce per una futura
 limitazione CPU dei processi non critici, basate sulla temperatura
 `hwTempHumTempSensor.4123`:
@@ -467,8 +476,13 @@ limitazione CPU dei processi non critici, basate sulla temperatura
 
 Il daemon calcola la fascia in memoria; prima della prima lettura valida lo
 stato è sconosciuto. Se il sensore non è disponibile, conserva lo stato
-precedente e registra l'errore. Il log principale riporta lo stato iniziale
-e le successive variazioni, con il timestamp del campione. Gli allarmi non
+precedente e registra l'errore. Se resta non disponibile per
+`SENSOR_MISSING_LIMIT_SAMPLES` campioni consecutivi (30 per impostazione
+predefinita, circa 30 secondi con cadenza di un secondo), lo stato viene
+portato almeno a **medio**; una fascia già alta non viene abbassata. Quando il
+sensore torna disponibile il contatore si azzera e riprende la logica normale.
+Il log principale riporta lo stato iniziale, le successive variazioni e il
+motivo della forzatura, con il timestamp del campione. Gli allarmi non
 influiscono ancora sulla fascia e non viene applicata alcuna limitazione CPU.
 
 ## Test del carico

@@ -230,6 +230,67 @@ static void test_missing_sensor_policy(void)
 	fclose(log_file);
 }
 
+static void test_snmp_failure_alert(void)
+{
+	FILE *log_file = tmpfile();
+	CHECK(log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	FILE *events_file = tmpfile();
+	CHECK(events_file != NULL);
+	monitor_t monitor = {.log = &log, .events = events_file};
+
+	for (unsigned int i = 0; i < SNMP_FAILURE_ALERT_SAMPLES - 1; i++) {
+		CHECK(track_snmp_status(&monitor, "ora", -1) == EXIT_SUCCESS);
+	}
+	CHECK(monitor.snmp_alert_reported == 0);
+
+	/* Alla soglia l'avviso e scritto una sola volta. */
+	CHECK(track_snmp_status(&monitor, "ora", -1) == EXIT_SUCCESS);
+	CHECK(monitor.snmp_alert_reported == 1);
+	CHECK(track_snmp_status(&monitor, "ora", -1) == EXIT_SUCCESS);
+	CHECK(monitor.snmp_failed_samples == SNMP_FAILURE_ALERT_SAMPLES + 1);
+
+	/* Il ritorno della risposta azzera il contatore e scrive il rientro. */
+	CHECK(track_snmp_status(&monitor, "ora", 0) == EXIT_SUCCESS);
+	CHECK(monitor.snmp_failed_samples == 0);
+	CHECK(monitor.snmp_alert_reported == 0);
+
+	CHECK(fseek(log_file, 0, SEEK_SET) == 0);
+	char line[512];
+	int alerts = 0;
+	int recoveries = 0;
+	while (fgets(line, sizeof(line), log_file) != NULL) {
+		if (strstr(line, "ALLARME: centralina") != NULL) {
+			alerts++;
+		}
+		if (strstr(line, "di nuovo raggiungibile") != NULL) {
+			recoveries++;
+		}
+	}
+	CHECK(alerts == 1);
+	CHECK(recoveries == 1);
+	fclose(log_file);
+
+	/* Il file eventi riceve le due righe lette da Telegram. */
+	CHECK(fseek(events_file, 0, SEEK_SET) == 0);
+	int event_lines = 0;
+	int down_events = 0;
+	int up_events = 0;
+	while (fgets(line, sizeof(line), events_file) != NULL) {
+		event_lines++;
+		if (strstr(line, "Monitoraggio ECC800: ora | CENTRALINA | NON RAGGIUNGIBILE |") != NULL) {
+			down_events++;
+		}
+		if (strstr(line, "Monitoraggio ECC800: ora | CENTRALINA | RAGGIUNGIBILE |") != NULL) {
+			up_events++;
+		}
+	}
+	CHECK(event_lines == 2);
+	CHECK(down_events == 1);
+	CHECK(up_events == 1);
+	fclose(events_file);
+}
+
 static void test_cpu_state_logging(void)
 
 {
@@ -993,6 +1054,7 @@ int main(void)
 	test_cpu_limit_state();
 	test_cpu_state_logging();
 	test_missing_sensor_policy();
+	test_snmp_failure_alert();
 	test_parse_seconds();
 	test_csv_escaping();
 	test_snmp_values();

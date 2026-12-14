@@ -187,6 +187,75 @@ int skip_sample(monitor_t *monitor, const char *reason)
 }
 
 /**
+ * Conta le letture SNMP fallite di fila. Dopo SNMP_FAILURE_ALERT_SAMPLES
+ * scrive un avviso nel log, una sola volta; al primo successo scrive il rientro.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE se il log non e scrivibile.
+ */
+/**
+ * Scrive una riga di evento monitoraggio nel file eventi, letto da Telegram.
+ * Formato: "Monitoraggio ECC800: <ora> | CENTRALINA | <stato> | <dettaglio>".
+ * Non fa nulla se il file eventi non e aperto.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE in caso di errore di scrittura.
+ */
+static int write_monitor_event(monitor_t *monitor, const char *timestamp,
+			       const char *state, const char *detail)
+{
+	if (monitor->events == NULL) {
+		return EXIT_SUCCESS;
+	}
+	int written = fprintf(monitor->events,
+			      "Monitoraggio ECC800: %s | CENTRALINA | %s | %s\n",
+			      timestamp, state, detail);
+	if (written < 0 || fflush(monitor->events) != 0) {
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+int track_snmp_status(monitor_t *monitor, const char *timestamp, int snmp_status)
+{
+	if (snmp_status == 0) {
+		if (monitor->snmp_alert_reported) {
+			int recovered_status = daemon_log_write(monitor->log,
+				"Centralina di nuovo raggiungibile dopo %u campioni senza risposta.",
+				monitor->snmp_failed_samples);
+			if (recovered_status != 0) {
+				return EXIT_FAILURE;
+			}
+			char detail[128];
+			snprintf(detail, sizeof(detail), "dopo %u campioni senza risposta",
+				 monitor->snmp_failed_samples);
+			if (write_monitor_event(monitor, timestamp, "RAGGIUNGIBILE", detail) != EXIT_SUCCESS) {
+				return EXIT_FAILURE;
+			}
+		}
+		monitor->snmp_failed_samples = 0;
+		monitor->snmp_alert_reported = 0;
+		return EXIT_SUCCESS;
+	}
+
+	if (monitor->snmp_failed_samples < UINT_MAX) {
+		monitor->snmp_failed_samples++;
+	}
+	if (monitor->snmp_failed_samples >= SNMP_FAILURE_ALERT_SAMPLES && !monitor->snmp_alert_reported) {
+		monitor->snmp_alert_reported = 1;
+		int alert_status = daemon_log_write(monitor->log,
+			"ALLARME: centralina non raggiungibile da %u campioni consecutivi.",
+			monitor->snmp_failed_samples);
+		if (alert_status != 0) {
+			return EXIT_FAILURE;
+		}
+		char detail[128];
+		snprintf(detail, sizeof(detail), "campioni senza risposta: %u",
+			 monitor->snmp_failed_samples);
+		if (write_monitor_event(monitor, timestamp, "NON RAGGIUNGIBILE", detail) != EXIT_SUCCESS) {
+			return EXIT_FAILURE;
+		}
+	}
+	return EXIT_SUCCESS;
+}
+
+/**
  * Esegue un campione completo: metriche locali, sensori SNMP, allarmi e
  * scrittura nel CSV.
  * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
@@ -238,6 +307,10 @@ int take_sample(monitor_t *monitor)
 
 	fusion_module_metrics_t metrics;
 	int snmp_status = snmp_client_read_metrics(&metrics);
+	int snmp_track_status = track_snmp_status(monitor, timestamp, snmp_status);
+	if (snmp_track_status != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
 
 	int alarms_status = update_alarms_if_due(monitor, timestamp, &current_time);
 	if (alarms_status != EXIT_SUCCESS) {

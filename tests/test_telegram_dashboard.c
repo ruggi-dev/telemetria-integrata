@@ -280,6 +280,23 @@ static void test_legacy_alarm_notifications(void)
 	CHECK(unlink(csv_path) == 0);
 }
 
+static void test_monitor_event_notifications(void)
+{
+	FILE *events = tmpfile();
+	CHECK(events != NULL);
+	CHECK(fputs("Monitoraggio ECC800: 2026-12-14 10:00:00 | CENTRALINA | NON RAGGIUNGIBILE | campioni senza risposta: 5\n"
+		    "Monitoraggio ECC800: 2026-12-14 10:00:09 | CENTRALINA | RAGGIUNGIBILE | dopo 5 campioni senza risposta\n"
+		    "Monitoraggio ECC800: riga incompleta\n", events) != EOF);
+	CHECK(fseek(events, 0, SEEK_SET) == 0);
+	char text[DASHBOARD_SIZE];
+	CHECK(read_alarm_event(events, "", text, sizeof(text)) == 1);
+	CHECK(strcmp(text, "Centralina ECC800: NON RAGGIUNGIBILE - campioni senza risposta: 5 (ora 2026-12-14 10:00:00)") == 0);
+	CHECK(read_alarm_event(events, "", text, sizeof(text)) == 1);
+	CHECK(strcmp(text, "Centralina ECC800: RAGGIUNGIBILE - dopo 5 campioni senza risposta (ora 2026-12-14 10:00:09)") == 0);
+	CHECK(read_alarm_event(events, "", text, sizeof(text)) == -1);
+	CHECK(fclose(events) == 0);
+}
+
 static void test_alarm_history_command(void)
 {
 	char csv_path[] = "/tmp/alarm-history-test-XXXXXX";
@@ -1145,6 +1162,7 @@ int main(void)
 	test_api_response();
 	test_alarm_presentation();
 	test_legacy_alarm_notifications();
+	test_monitor_event_notifications();
 	test_alarm_history_command();
 	test_live_commands();
 	test_http_send_and_edit();

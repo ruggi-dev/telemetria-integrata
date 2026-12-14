@@ -2244,6 +2244,34 @@ static int format_current_alarm_event(char *line, char *text, size_t size)
 }
 
 /**
+ * Formatta una riga "Monitoraggio ECC800: <ora> | CENTRALINA | <stato> | <dettaglio>".
+ * @param line Riga del file eventi, non modificata.
+ * @param text Buffer che riceve il messaggio.
+ * @param size Capacità del buffer.
+ * @return 0 se il testo è stato prodotto, -1 se la riga non ha il formato atteso.
+ */
+static int format_monitor_event(const char *line, char *text, size_t size)
+{
+	const char *body = line + strlen("Monitoraggio ECC800: ");
+	const char *first = strstr(body, " | ");
+	const char *second = first != NULL ? strstr(first + 3, " | ") : NULL;
+	const char *third = second != NULL ? strstr(second + 3, " | ") : NULL;
+	if (third == NULL)
+	{
+		return -1;
+	}
+	int written = snprintf(text, size, "Centralina ECC800: %.*s - %s (ora %.*s)",
+			       (int)(third - (second + 3)), second + 3,
+			       third + 3,
+			       (int)(first - body), body);
+	if (written < 0 || (size_t)written >= size)
+	{
+		return -1;
+	}
+	return 0;
+}
+
+/**
  * Legge e formatta il prossimo evento disponibile nel log degli allarmi.
  * @param events Log aperto in lettura, oppure NULL se non disponibile.
  * @param csv_path Percorso del CSV usato per gli eventi nel formato precedente.
@@ -2284,9 +2312,14 @@ static int read_alarm_event(FILE *events, const char *csv_path, char *text, size
 	}
 	int status;
 	int is_current_format = strncmp(line, "Inizio ECC800: ", 15) == 0;
+	int is_monitor_format = strncmp(line, "Monitoraggio ECC800: ", 21) == 0;
 	if (is_current_format)
 	{
 		status = format_current_alarm_event(line, text, size);
+	}
+	else if (is_monitor_format)
+	{
+		status = format_monitor_event(line, text, size);
 	}
 	else
 	{
