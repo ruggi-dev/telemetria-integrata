@@ -32,10 +32,16 @@ typedef struct {
 
 	/* Ultimo esito di temperature_alarm_is_active, per loggare solo i cambi. */
 	int temperature_alarm_reported;
+
+	/* Campioni consecutivi senza temperatura del sensore; azzerato quando torna valida. */
+	unsigned int sensor_missing_samples;
 } monitor_t;
 
 /* Numero di campioni saltati di seguito oltre il quale il daemon si arresta. */
 #define MAX_CONSECUTIVE_SAMPLE_FAILURES 10
+
+/* Campioni consecutivi senza temperatura oltre i quali lo stato CPU e portato almeno a medio. */
+#define SENSOR_MISSING_LIMIT_SAMPLES 30
 
 
 #endif /* MONITOR_H */

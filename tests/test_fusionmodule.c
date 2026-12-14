@@ -184,7 +184,54 @@ static void test_cpu_limit_state(void)
 	CHECK(daemon_log_close(&log) == 0);
 }
 
+static void test_missing_sensor_policy(void)
+{
+	FILE *log_file = tmpfile();
+	CHECK(log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	monitor_t monitor = {.log = &log, .cpu_state = CPU_LIMIT_NORMAL};
+	fusion_module_metrics_t metrics;
+	initialize_metrics(&metrics, "Timeout SNMP");
+	const cpu_limit_thresholds_t thresholds = CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER;
+	size_t sensor_index = 0;
+	while (sensor_index < FUSION_SENSOR_COUNT &&
+	       strcmp(metrics.sensors[sensor_index].oid, thresholds.sensor_oid) != 0)
+	{
+		sensor_index++;
+	}
+	CHECK(sensor_index < FUSION_SENSOR_COUNT);
+	snmp_metric_t *sensor = &metrics.sensors[sensor_index];
+
+	/* Sotto il limite lo stato non cambia. */
+	for (unsigned int i = 0; i < SENSOR_MISSING_LIMIT_SAMPLES - 1; i++)
+	{
+		CHECK(choose_cpu_state(&monitor, &metrics, "assente") == EXIT_SUCCESS);
+	}
+	CHECK(monitor.cpu_state == CPU_LIMIT_NORMAL);
+
+	/* Al limite lo stato diventa medio e resta medio alle letture successive. */
+	CHECK(choose_cpu_state(&monitor, &metrics, "limite") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_MEDIUM);
+	CHECK(choose_cpu_state(&monitor, &metrics, "oltre") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_MEDIUM);
+
+	/* Uno stato alto non viene abbassato dalla regola. */
+	monitor.cpu_state = CPU_LIMIT_HIGH;
+	CHECK(choose_cpu_state(&monitor, &metrics, "alto") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_HIGH);
+
+	/* Il ritorno del sensore azzera il contatore e riprende la logica normale. */
+	sensor->error[0] = '\0';
+	sensor->value = 37.0;
+	CHECK(choose_cpu_state(&monitor, &metrics, "ritorno") == EXIT_SUCCESS);
+	CHECK(monitor.sensor_missing_samples == 0);
+	CHECK(monitor.cpu_state == CPU_LIMIT_NORMAL);
+
+	fclose(log_file);
+}
+
 static void test_cpu_state_logging(void)
+
 {
 	FILE *log_file = tmpfile();
 	CHECK(log_file != NULL);
@@ -945,6 +992,7 @@ int main(void)
 {
 	test_cpu_limit_state();
 	test_cpu_state_logging();
+	test_missing_sensor_policy();
 	test_parse_seconds();
 	test_csv_escaping();
 	test_snmp_values();

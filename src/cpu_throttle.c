@@ -102,6 +102,39 @@ int temperature_alarm_is_active(monitor_t *monitor)
 	return active;
 }
 
+/**
+ * Conta un campione senza temperatura. Oltre SENSOR_MISSING_LIMIT_SAMPLES lo
+ * stato CPU viene portato almeno a medio (sotto medio: normale, leggera o
+ * sconosciuta). Uno stato gia medio o alto non viene abbassato.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE se il log non e scrivibile.
+ */
+int enforce_missing_sensor_policy(monitor_t *monitor)
+{
+	if (monitor->sensor_missing_samples < UINT_MAX)
+	{
+		monitor->sensor_missing_samples++;
+	}
+	if (monitor->sensor_missing_samples < SENSOR_MISSING_LIMIT_SAMPLES)
+	{
+		return EXIT_SUCCESS;
+	}
+	if (monitor->cpu_state >= CPU_LIMIT_MEDIUM)
+	{
+		return EXIT_SUCCESS;
+	}
+
+	monitor->cpu_state = CPU_LIMIT_MEDIUM;
+	int log_status = daemon_log_write(monitor->log,
+					  "Sensore temperatura assente da %u campioni: stato CPU portato a medio.",
+					  monitor->sensor_missing_samples);
+	if (log_status != 0)
+	{
+		fprintf(stderr, "Errore scrittura log sensore temperatura.\n");
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
 int choose_cpu_state (monitor_t *monitor,
 							const fusion_module_metrics_t *metrics,
 							const char *timestamp)
@@ -116,6 +149,14 @@ int choose_cpu_state (monitor_t *monitor,
 
 	double sensor_value;
 	int sensor_status = metrics_get_sensor_value(metrics, thresholds.sensor_oid, &sensor_value);
+		if (sensor_status == 0)
+		{
+			monitor->sensor_missing_samples = 0;
+		}
+		else if (enforce_missing_sensor_policy(monitor) != EXIT_SUCCESS)
+		{
+			return EXIT_FAILURE;
+		}
 	if (sensor_status != 0)
 	{
 		int log_status = daemon_log_write(monitor->log,
