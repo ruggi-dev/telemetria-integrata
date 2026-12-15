@@ -8,6 +8,7 @@
 #include "metrics.h"
 #include "fusion_thresholds.h"
 #include "snmp_reader.h"
+#include "process_scan.h"
 
 /* Tutto lo stato necessario al ciclo di campionamento. */
 typedef struct {
@@ -49,6 +50,13 @@ typedef struct {
 	unsigned long reader_alarm_seq;
 	/* Vero dopo l'avviso di dati SNMP non aggiornati, fino al ritorno di dati recenti. */
 	int snmp_stale_reported;
+
+	/* Whitelist per la classificazione dei processi; NULL se disattivata. */
+	const process_whitelist_t *whitelist;
+	/* Radice di /proc (NULL = "/proc"), configurabile per i test. */
+	const char *proc_root;
+	unsigned int samples_since_process_scan;
+	int process_scan_done;
 } monitor_t;
 
 /* Numero di campioni SNMP falliti di fila oltre il quale si registra l'avviso. */

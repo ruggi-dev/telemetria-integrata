@@ -275,6 +275,33 @@ int track_snmp_status(monitor_t *monitor, const char *timestamp, int snmp_status
 }
 
 /**
+ * Classifica i processi in base alla whitelist e scrive il risultato nel log.
+ * Nessun limite viene applicato. Gira al primo campione, ogni
+ * PROCESS_SCAN_EVERY_SAMPLES campioni e a ogni cambio di stato CPU; al primo
+ * campione e ai cambi di stato scrive anche una riga per processo.
+ * Un errore di scansione viene solo registrato: il daemon continua.
+ */
+static void scan_processes_if_due(monitor_t *monitor, int state_changed)
+{
+	if (monitor->whitelist == NULL)
+		return;
+	if (monitor->samples_since_process_scan < UINT_MAX)
+		monitor->samples_since_process_scan++;
+	int first_scan = !monitor->process_scan_done;
+	if (!first_scan && !state_changed &&
+	    monitor->samples_since_process_scan < PROCESS_SCAN_EVERY_SAMPLES)
+		return;
+
+	monitor->samples_since_process_scan = 0;
+	monitor->process_scan_done = 1;
+	const char *proc_root = monitor->proc_root != NULL ? monitor->proc_root : "/proc";
+	process_scan_summary_t summary;
+	if (process_scan(proc_root, monitor->whitelist, &summary, monitor->log,
+			 first_scan || state_changed) != 0)
+		daemon_log_write(monitor->log, "Scansione dei processi non riuscita.");
+}
+
+/**
  * Esegue un campione completo: metriche locali, sensori SNMP, allarmi e
  * scrittura nel CSV.
  * @return EXIT_SUCCESS, oppure EXIT_FAILURE dopo aver segnalato l'errore.
@@ -334,10 +361,12 @@ int take_sample(monitor_t *monitor)
 
 
 	
+	cpu_limit_state_t state_before_update = monitor->cpu_state;
 	int choose_state_status = update_cpu_state(monitor, &metrics, timestamp);
-	if(choose_state_status != EXIT_SUCCESS) {
+	if (choose_state_status != EXIT_SUCCESS) {
 		return EXIT_FAILURE;
 	}
+	scan_processes_if_due(monitor, monitor->cpu_state != state_before_update);
 	
 
 	alarm_counts_t alarm_counts = count_alarm_levels(monitor->alarm_tracker.alarms,

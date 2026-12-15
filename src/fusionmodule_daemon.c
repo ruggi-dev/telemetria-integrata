@@ -53,6 +53,8 @@ int main(int argc, char **argv)
 		.duration = 0,
 		.enable_telegram_monitor = 0,
 		.check_only = 0,
+		.whitelist_path = PROCESS_WHITELIST_DEFAULT_PATH,
+		.process_limit_dry_run = 0,
 	};
 
 	options_result_t parsed = parse_options(argc, argv, &options);
@@ -162,6 +164,14 @@ int main(int argc, char **argv)
 		.duration = options.duration,
 		.cpu_state = CPU_LIMIT_UNKNOWN,
 	};
+	/* Primo passo della limitazione: solo classificazione nel log, nessun limite. */
+	process_whitelist_t whitelist = {0};
+	if (options.process_limit_dry_run &&
+	    whitelist_load(options.whitelist_path, &whitelist, &log) == 0)
+	{
+		monitor.whitelist = &whitelist;
+	}
+
 	int prepare_status = prepare_monitor(&monitor);
 	if (prepare_status != EXIT_SUCCESS)
 	{
@@ -184,6 +194,9 @@ int main(int argc, char **argv)
 	/* Il thread va fermato prima che release_resources chiuda la sessione SNMP. */
 	snmp_reader_stop(&snmp_reader);
 	monitor.reader = NULL;
+
+	monitor.whitelist = NULL;
+	whitelist_free(&whitelist);
 
 	int stop_status = log_stop_reason(&log, sampling_status);
 	return finish_program(&resources, stop_status);

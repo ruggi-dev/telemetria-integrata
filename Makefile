@@ -32,7 +32,8 @@ TELEGRAM_TEST_TARGET = $(BUILD_DIR)/test-telegram-dashboard
 # Moduli del daemon, condivisi con il test.
 MODULE_SRCS = src/signals.c src/time_utils.c src/alarms.c src/csv_writer.c \
               src/cpu_throttle.c src/sampling.c src/options.c src/startup.c \
-              src/telegram_launcher.c src/snmp_reader.c
+              src/telegram_launcher.c src/snmp_reader.c \
+              src/process_scan.c
 COMMON_SRCS = src/cli.c src/metrics.c src/daemon_log.c src/snmp_oid.c
 LIB_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(MODULE_SRCS) $(COMMON_SRCS))
 

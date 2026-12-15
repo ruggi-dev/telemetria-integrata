@@ -47,6 +47,8 @@ void print_usage(const char *program)
 	       "  -o file                  file CSV; se esiste viene sovrascritto (predefinito: derivato dal log)\n"
 	       "  -t, --telegram           avvia anche il monitor Telegram\n"
 	       "      --check              verifica connessione SNMP e sensori, poi esce senza creare file\n"
+	       "      --whitelist file     whitelist dei processi protetti (predefinita /etc/telemetria/whitelist.conf)\n"
+	       "      --process-limit-dry-run  classifica i processi e scrive nel log, senza limitare nulla\n"
 	       "  -V, --version            mostra la versione ed esce\n"
 	       "  -h, --help               mostra questo aiuto\n"
 	       "\n"
@@ -129,6 +131,8 @@ options_result_t parse_options(int argc,
 		{"timeout", required_argument, NULL, 'T'},
 		{"telegram", no_argument, NULL, 't'},
 		{"check", no_argument, NULL, OPTION_CHECK},
+		{"whitelist", required_argument, NULL, OPTION_WHITELIST},
+		{"process-limit-dry-run", no_argument, NULL, OPTION_PROCESS_LIMIT_DRY_RUN},
 		{"version", no_argument, NULL, 'V'},
 		{"help", no_argument, NULL, 'h'},
 		{NULL, 0, NULL, 0}
@@ -210,6 +214,12 @@ options_result_t parse_options(int argc,
 			break;
 		case OPTION_CHECK:
 			options->check_only = 1;
+			break;
+		case OPTION_WHITELIST:
+			options->whitelist_path = optarg;
+			break;
+		case OPTION_PROCESS_LIMIT_DRY_RUN:
+			options->process_limit_dry_run = 1;
 			break;
 		case 'V':
 			printf("fusionmodule-daemon %s\n", FUSIONMODULE_MONITOR_VERSION);

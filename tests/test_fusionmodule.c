@@ -1171,6 +1171,8 @@ static void test_csv_overwrite(void)
 	remove(path);
 }
 
+#include "test_process_scan.inc"
+
 int main(void)
 {
 	test_cpu_limit_state();
@@ -1199,6 +1201,7 @@ int main(void)
 	test_cli_options();
 	test_required_options();
 	test_csv_overwrite();
+	test_process_scan_module();
 	puts("Tutti i test fusionmodule sono stati superati.");
 	return EXIT_SUCCESS;
 }

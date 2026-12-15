@@ -24,6 +24,8 @@ typedef struct {
 	unsigned int snmp_retries;
 	int enable_telegram_monitor;
 	int check_only;
+	const char *whitelist_path;
+	int process_limit_dry_run;
 } program_options_t;
 
 typedef enum
@@ -36,7 +38,9 @@ typedef enum
 
 /* Valore fuori dall'intervallo dei caratteri, per le opzioni solo lunghe. */
 enum {
-	OPTION_CHECK = 256
+	OPTION_CHECK = 256,
+	OPTION_WHITELIST,
+	OPTION_PROCESS_LIMIT_DRY_RUN
 };
 
 void print_usage(const char *program);

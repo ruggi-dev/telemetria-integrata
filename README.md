@@ -118,6 +118,7 @@ proprio header `include/<modulo>.h`.
 | `telegram_launcher.c` | avvio e arresto del processo `telegram-dashboard` |
 | `snmp_metrics.c`, `snmp_oid.c` | sessione SNMPv3, lettura di sensori e allarmi ECC800 |
 | `metrics.c` | contatori CPU e I/O da `/proc` |
+| `process_scan.c` | whitelist e classificazione dei processi per la limitazione CPU (solo prova) |
 | `daemon_log.c` | log del daemon |
 | `cli.c` | conversione dei valori numerici delle opzioni |
 | `telegram_dashboard.c` | programma separato della dashboard Telegram |
@@ -208,6 +209,8 @@ L'agente si indica come argomento posizionale oppure con `-H`
 | `-d secondi`, `--duration` | durata della raccolta; senza, continua fino a Ctrl+C o SIGTERM | - |
 | `-t`, `--telegram`         | avvia anche la dashboard Telegram associata al CSV | - |
 | `--check`                  | verifica la connessione e la lettura dei sensori, poi esce | - |
+| `--whitelist file`         | whitelist dei processi protetti (predefinita `/etc/telemetria/whitelist.conf`) | - |
+| `--process-limit-dry-run`  | classifica i processi e scrive il risultato nel log, senza limitare nulla | - |
 | `-V`, `--version`          | mostra la versione ed esce | - |
 | `-h`, `--help`             | mostra l'aiuto | - |
 
@@ -234,6 +237,72 @@ previsto esattamente alla scadenza può essere eseguito, a meno che un ciclo
 precedente non abbia già raggiunto la fine della raccolta. Una richiesta SNMP
 già avviata può far terminare il programma dopo la durata indicata. Se la
 durata è inferiore all'intervallo, non viene registrato alcun campione.
+
+## Classificazione dei processi (prova)
+
+Primo passo della limitazione dei processi non critici in base allo stato CPU.
+Con `--process-limit-dry-run` il daemon legge una whitelist, scansiona `/proc`
+e scrive nel log quali processi proteggerebbe e quali limiterebbe.
+**Nessun processo viene spostato e nessun limite viene applicato.** Senza
+l'opzione il daemon si comporta come prima e non legge la whitelist.
+
+### Whitelist
+
+File di testo, una regola per riga; `#` inizia un commento:
+
+```text
+unit dbus.service                     # unit systemd (dal cgroup del processo)
+exe  /usr/local/bin/telegram-dashboard  # percorso assoluto dell'eseguibile reale
+unit xrdp-sesman.service inherit no   # protegge il servizio ma non i processi figli
+```
+
+- `unit` confronta la unit systemd ricavata da `/proc/<pid>/cgroup`
+  (ultimo componente `.service`, altrimenti `.scope`).
+- `exe` confronta il percorso reale in `/proc/<pid>/exe`.
+- `inherit no`: un figlio con la stessa unit o lo stesso eseguibile del padre
+  resta limitabile (utile per non proteggere le sessioni desktop di xrdp).
+- Il nome del processo non viene mai usato, perché qualsiasi utente può
+  cambiarlo.
+- Una riga non valida viene ignorata e segnalata nel log con il suo numero; se
+  il file manca, la classificazione viene disattivata e il daemon continua.
+
+Il file deve appartenere a root e non essere scrivibile dall'utente del daemon:
+
+```bash
+sudo mkdir -p /etc/telemetria
+sudo cp whitelist.conf /etc/telemetria/whitelist.conf
+sudo chmod 644 /etc/telemetria/whitelist.conf
+```
+
+### Avvio e risultato
+
+```bash
+./build/fusionmodule-daemon --process-limit-dry-run -d 30
+grep -E 'Whitelist|Processo|Scansione processi' <log del daemon>
+```
+
+Ogni processo è classificato come:
+
+| Classe | Processi |
+| --- | --- |
+| escluso | PID 1 e thread del kernel, mai toccati |
+| protetto | corrisponde a una regola della whitelist |
+| limitabile | tutti gli altri |
+
+La scansione avviene al primo campione, ogni 10 campioni
+(`PROCESS_SCAN_EVERY_SAMPLES`) e a ogni cambio di stato CPU. Al primo campione e
+ai cambi di stato il log contiene una riga per processo, altrimenti solo il
+riepilogo. Un errore di scansione è registrato nel log e non ferma il daemon.
+
+Note:
+
+- I processi protetti sono segnalati "fuori da `telemetria-protected.slice`"
+  finché quella slice non viene creata (passo successivo).
+- Senza root il daemon non legge l'eseguibile dei processi di altri utenti
+  (`exe=?`): per questi valgono solo le regole `unit`. Con `sudo -E` vengono
+  lette entrambe, ma log e CSV risultano di proprietà di root.
+
+I test (`make test`) usano una `/proc` finta in `/tmp` e non richiedono root.
 
 ## Metriche, allarmi e file prodotti
 
