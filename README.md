@@ -238,6 +238,27 @@ precedente non abbia già raggiunto la fine della raccolta. Una richiesta SNMP
 già avviata può far terminare il programma dopo la durata indicata. Se la
 durata è inferiore all'intervallo, non viene registrato alcun campione.
 
+## Installazione come servizio
+
+Il daemon gira come root nella slice `telemetria-protected.slice`, che non
+viene mai limitata; `telegram-dashboard` è un suo figlio e ci resta.
+
+```bash
+make
+sudo make install MIB_SRC=$HOME/MIB
+sudo nano /etc/telemetria/env        # credenziali SNMP e Telegram (0600)
+sudo systemctl daemon-reload
+sudo systemctl enable --now fusionmodule-daemon
+systemd-cgls -u telemetria-protected.slice
+```
+
+`make install` copia i binari in `/usr/local/bin`, le unit in
+`/etc/systemd/system`, i MIB in `/usr/local/share/telemetria/mib` e, solo se
+non esistono già, `/etc/telemetria/whitelist.conf` e `/etc/telemetria/env`.
+`MIB_SRC` va passato esplicitamente perché con `sudo` `$HOME` diventa `/root`.
+CSV e log finiscono in `/var/lib/telemetria/output/`.
+`sudo make uninstall` rimuove binari e unit, non la configurazione.
+
 ## Classificazione dei processi (prova)
 
 Primo passo della limitazione dei processi non critici in base allo stato CPU.

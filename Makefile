@@ -46,7 +46,7 @@ TELEGRAM_TEST_OBJS = $(OBJ_DIR)/test_telegram_dashboard.o
 
 ALL_OBJS = $(DAEMON_OBJS) $(FUSION_TEST_OBJS) $(TELEGRAM_OBJS) $(TELEGRAM_TEST_OBJS)
 
-.PHONY: all clean test check fusionmodule-daemon telegram-dashboard test-telegram-dashboard
+.PHONY: all clean install uninstall test check fusionmodule-daemon telegram-dashboard test-telegram-dashboard
 
 all: $(DAEMON_TARGET) $(TELEGRAM_TARGET)
 
@@ -92,6 +92,30 @@ $(OBJ_DIR)/%.o: tests/%.c | $(OBJ_DIR)
 
 $(OBJ_DIR):
 	mkdir -p $@
+
+# --- Installazione (richiede root) --------------------------------------
+
+PREFIX     ?= /usr/local
+SYSCONFDIR ?= /etc/telemetria
+UNITDIR    ?= /etc/systemd/system
+MIB_SRC    ?= $(HOME)/MIB
+
+install: all
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(SYSCONFDIR) $(DESTDIR)$(UNITDIR)
+	install -m 755 $(DAEMON_TARGET) $(TELEGRAM_TARGET) $(DESTDIR)$(PREFIX)/bin/
+	install -m 644 scripts/systemd/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/
+	install -m 644 scripts/systemd/fusionmodule-daemon.service $(DESTDIR)$(UNITDIR)/
+	test -e $(DESTDIR)$(SYSCONFDIR)/whitelist.conf || \
+		install -m 644 scripts/whitelist.conf $(DESTDIR)$(SYSCONFDIR)/whitelist.conf
+	test -e $(DESTDIR)$(SYSCONFDIR)/env || \
+		install -m 600 scripts/systemd/env.example $(DESTDIR)$(SYSCONFDIR)/env
+	if [ -d "$(MIB_SRC)" ]; then \
+		install -d $(DESTDIR)$(PREFIX)/share/telemetria/mib && \
+		cp -r "$(MIB_SRC)"/. $(DESTDIR)$(PREFIX)/share/telemetria/mib/; fi
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/fusionmodule-daemon $(DESTDIR)$(PREFIX)/bin/telegram-dashboard
+	rm -f $(DESTDIR)$(UNITDIR)/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/fusionmodule-daemon.service
 
 clean:
 	rm -rf $(BUILD_DIR)

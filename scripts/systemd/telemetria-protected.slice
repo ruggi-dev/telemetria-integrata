@@ -1,0 +1,9 @@
+# Slice dei processi che non devono mai essere limitati:
+# il daemon, telegram-dashboard e i processi in whitelist spostati dal daemon.
+[Unit]
+Description=Telemetria integrata - processi protetti dalla limitazione CPU
+Before=slices.target
+
+[Slice]
+CPUAccounting=yes
+CPUWeight=1000

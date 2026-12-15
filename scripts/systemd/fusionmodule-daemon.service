@@ -1,0 +1,21 @@
+# Daemon di telemetria: gira come root nella slice protetta.
+[Unit]
+Description=Telemetria integrata - fusionmodule-daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Slice=telemetria-protected.slice
+# Credenziali SNMP e token Telegram (file 0600 di root, non versionato).
+EnvironmentFile=/etc/telemetria/env
+WorkingDirectory=/var/lib/telemetria
+StateDirectory=telemetria
+ExecStart=/usr/local/bin/fusionmodule-daemon -t -M /usr/local/share/telemetria/mib --whitelist /etc/telemetria/whitelist.conf
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
