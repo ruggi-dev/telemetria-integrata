@@ -1172,6 +1172,7 @@ static void test_csv_overwrite(void)
 }
 
 #include "test_process_scan.inc"
+#include "test_cgroup_limit.inc"
 
 int main(void)
 {
@@ -1202,6 +1203,7 @@ int main(void)
 	test_required_options();
 	test_csv_overwrite();
 	test_process_scan_module();
+	test_cgroup_limit_module();
 	puts("Tutti i test fusionmodule sono stati superati.");
 	return EXIT_SUCCESS;
 }
