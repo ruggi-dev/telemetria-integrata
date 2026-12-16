@@ -451,6 +451,75 @@ static void test_cpu_state_logging(void)
 	CHECK(debug_cpu_state(&monitor, NULL) == EXIT_FAILURE);
 }
 
+/* Un evento per Telegram a ogni cambio di stato CPU; nessuno all'avvio in stato normale. */
+static void test_cpu_state_events(void)
+{
+	FILE *events = tmpfile();
+	CHECK(events != NULL);
+	monitor_t monitor = {.events = events, .cpu_state = CPU_LIMIT_NORMAL,
+			     .cgroup_root = "/sys/fs/cgroup", .applied_limit_pct = 100};
+
+	/* Avvio in stato normale e stato invariato: nessun evento. */
+	CHECK(write_cpu_state_event(&monitor, "t1", CPU_LIMIT_UNKNOWN, 100) == EXIT_SUCCESS);
+	CHECK(write_cpu_state_event(&monitor, "t2", CPU_LIMIT_NORMAL, 100) == EXIT_SUCCESS);
+
+	/* Passaggio a limitazione media e ritorno a normale. */
+	monitor.cpu_state = CPU_LIMIT_MEDIUM;
+	monitor.applied_limit_pct = 90;
+	CHECK(write_cpu_state_event(&monitor, "t3", CPU_LIMIT_NORMAL, 100) == EXIT_SUCCESS);
+	monitor.cpu_state = CPU_LIMIT_NORMAL;
+	monitor.applied_limit_pct = 100;
+	CHECK(write_cpu_state_event(&monitor, "t4", CPU_LIMIT_MEDIUM, 90) == EXIT_SUCCESS);
+
+	/* Avvio direttamente in limitazione: evento scritto. */
+	monitor_t started = {.events = events, .cpu_state = CPU_LIMIT_HIGH,
+			     .cgroup_root = "/sys/fs/cgroup", .applied_limit_pct = 85};
+	CHECK(write_cpu_state_event(&started, "t5", CPU_LIMIT_UNKNOWN, 85) == EXIT_SUCCESS);
+
+	/* Sensore non disponibile: stato diverso, percentuale invariata. */
+	monitor.cpu_state = CPU_LIMIT_UNKNOWN;
+	CHECK(write_cpu_state_event(&monitor, "t6", CPU_LIMIT_NORMAL, 100) == EXIT_SUCCESS);
+
+	/* Limitazione non attiva. */
+	monitor.cgroup_root = NULL;
+	monitor.applied_limit_pct = -1;
+	monitor.cpu_state = CPU_LIMIT_LIGHT;
+	CHECK(write_cpu_state_event(&monitor, "t7", CPU_LIMIT_UNKNOWN, -1) == EXIT_SUCCESS);
+
+	/* Limite non applicato: l'evento lo segnala. */
+	monitor.cgroup_root = "/sys/fs/cgroup";
+	monitor.cpu_state = CPU_LIMIT_HIGH;
+	monitor.applied_limit_pct = 100;
+	CHECK(write_cpu_state_event(&monitor, "t8", CPU_LIMIT_LIGHT, 100) == EXIT_SUCCESS);
+
+	CHECK(fseek(events, 0, SEEK_SET) == 0);
+	char line[512];
+	const char *expected[] = {
+		"| STATO CPU | STATO CPU: LIMITAZIONE MEDIA | user.slice al 90% (prima 100%)",
+		"| STATO CPU | STATO CPU: NORMALE | user.slice al 100% (prima 90%)",
+		"| STATO CPU | STATO CPU: LIMITAZIONE ALTA | user.slice al 85% (invariato)",
+		"| STATO CPU | STATO CPU: SCONOSCIUTO | user.slice al 100% (invariato)",
+		"| STATO CPU | STATO CPU: LIMITAZIONE LEGGERA | limitazione CPU non attiva",
+		"| STATO CPU | STATO CPU: LIMITAZIONE ALTA | "
+		"limite CPU al 85% non applicato; user.slice al 100%",
+	};
+	for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+		CHECK(fgets(line, sizeof(line), events) != NULL);
+		CHECK(strstr(line, expected[i]) != NULL);
+	}
+	CHECK(fgets(line, sizeof(line), events) == NULL);
+	CHECK(fclose(events) == 0);
+
+	/* File eventi non scrivibile: errore. */
+	FILE *full = tmpfile();
+	CHECK(full != NULL);
+	CHECK(freopen("/dev/full", "w", full) == full);
+	monitor.events = full;
+	monitor.cpu_state = CPU_LIMIT_MEDIUM;
+	CHECK(write_cpu_state_event(&monitor, "t9", CPU_LIMIT_HIGH, 85) == EXIT_FAILURE);
+	CHECK(fclose(full) == 0);
+}
+
 static void test_parse_seconds(void)
 {
 	unsigned int value = 0;
@@ -1241,6 +1310,7 @@ int main(void)
 {
 	test_cpu_limit_state();
 	test_cpu_state_logging();
+	test_cpu_state_events();
 	test_missing_sensor_policy();
 	test_snmp_failure_alert();
 	test_snmp_reader_lifecycle();

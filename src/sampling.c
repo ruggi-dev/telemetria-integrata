@@ -329,9 +329,9 @@ static void scan_processes_if_due(monitor_t *monitor, int state_changed, const c
  * Con --process-limit scrive in user.slice/cpu.max la percentuale dello stato
  * CPU corrente, solo se diversa dall'ultima scritta. Se la scrittura fallisce
  * applied_limit_pct non cambia e si riprova al campione successivo.
- * @return EXIT_SUCCESS, oppure EXIT_FAILURE se il file eventi non e scrivibile.
+ * @return EXIT_SUCCESS.
  */
-static int apply_cpu_limit_if_changed(monitor_t *monitor, const char *timestamp)
+static int apply_cpu_limit_if_changed(monitor_t *monitor)
 {
 	if (monitor->cgroup_root == NULL)
 		return EXIT_SUCCESS;
@@ -340,14 +340,56 @@ static int apply_cpu_limit_if_changed(monitor_t *monitor, const char *timestamp)
 		return EXIT_SUCCESS;
 	if (cgroup_limit_apply(monitor->cgroup_root, pct, monitor->log) != 0)
 		return EXIT_SUCCESS; /* gia nel log; nuovo tentativo al prossimo campione */
-	int previous = monitor->applied_limit_pct;
 	monitor->applied_limit_pct = pct;
-	char detail[128];
-	snprintf(detail, sizeof(detail), CGROUP_LIMITED_SLICE " al %d%% (prima %d%%)", pct, previous);
-	return write_monitor_event_from(monitor, timestamp, "LIMITE CPU",
-					pct == CGROUP_LIMIT_PCT_NORMAL ? "LIMITE CPU RIMOSSO"
-								       : "LIMITE CPU APPLICATO",
-					detail);
+	return EXIT_SUCCESS;
+}
+
+/**
+ * Scrive un evento per Telegram a ogni cambio di stato CPU, con il nome del
+ * nuovo stato e il limite applicato a user.slice. All'avvio in stato normale
+ * non scrive nulla.
+ * @param previous_state Stato del campione precedente.
+ * @param previous_pct Percentuale applicata prima del campione corrente.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE se il file eventi non e scrivibile.
+ */
+int write_cpu_state_event(monitor_t *monitor, const char *timestamp,
+			  cpu_limit_state_t previous_state, int previous_pct)
+{
+	int first_evaluation = !monitor->cpu_state_reported;
+	monitor->cpu_state_reported = 1;
+	if (monitor->cpu_state == previous_state)
+		return EXIT_SUCCESS;
+	if (first_evaluation && monitor->cpu_state == CPU_LIMIT_NORMAL)
+		return EXIT_SUCCESS;
+
+	const char *state_name = cpu_limit_state_name(monitor->cpu_state);
+	char title[96];
+	const char prefix[] = "STATO CPU: ";
+	size_t used = sizeof(prefix) - 1;
+	if (state_name == NULL || strlen(state_name) + used >= sizeof(title))
+		return EXIT_FAILURE;
+	memcpy(title, prefix, used);
+	for (size_t i = 0; state_name[i] != '\0'; i++)
+		title[used + i] = (char)toupper((unsigned char)state_name[i]);
+	title[used + strlen(state_name)] = '\0';
+
+	char detail[160];
+	if (monitor->cgroup_root == NULL) {
+		snprintf(detail, sizeof(detail), "limitazione CPU non attiva");
+	} else {
+		int applied = monitor->applied_limit_pct;
+		int intended = get_cpu_limit_percentage(monitor->cpu_state);
+		if (applied != intended)
+			snprintf(detail, sizeof(detail), "limite CPU al %d%% non applicato; "
+				 CGROUP_LIMITED_SLICE " al %d%%", intended, applied);
+		else if (applied == previous_pct)
+			snprintf(detail, sizeof(detail),
+				 CGROUP_LIMITED_SLICE " al %d%% (invariato)", applied);
+		else
+			snprintf(detail, sizeof(detail), CGROUP_LIMITED_SLICE " al %d%% (prima %d%%)",
+				 applied, previous_pct);
+	}
+	return write_monitor_event_from(monitor, timestamp, "STATO CPU", title, detail);
 }
 
 /**
@@ -410,12 +452,16 @@ int take_sample(monitor_t *monitor)
 
 
 	
+	int previous_pct = monitor->applied_limit_pct;
 	cpu_limit_state_t state_before_update = monitor->cpu_state;
 	int choose_state_status = update_cpu_state(monitor, &metrics, timestamp);
 	if (choose_state_status != EXIT_SUCCESS) {
 		return EXIT_FAILURE;
 	}
-	if (apply_cpu_limit_if_changed(monitor, timestamp) != EXIT_SUCCESS) {
+	if (apply_cpu_limit_if_changed(monitor) != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+	if (write_cpu_state_event(monitor, timestamp, state_before_update, previous_pct) != EXIT_SUCCESS) {
 		return EXIT_FAILURE;
 	}
 	scan_processes_if_due(monitor, monitor->cpu_state != state_before_update, timestamp);

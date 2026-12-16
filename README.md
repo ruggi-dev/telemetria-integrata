@@ -522,14 +522,18 @@ con `(in user.slice)`.
 | --- | --- | --- |
 | `Limitazione CPU attiva su ...` | - | avvio riuscito |
 | `Limitazione CPU disattivata: ...` | - | un controllo di avvio fallito |
-| `Limite CPU user.slice: 90% (cpu.max = ...)` | `LIMITE CPU APPLICATO` | cambio di percentuale |
-| `Limite CPU user.slice: 100% ...` | `LIMITE CPU RIMOSSO` | ritorno allo stato normale |
+| `Limite CPU user.slice: 90% (cpu.max = ...)` | - | cambio di percentuale |
+| `Stato CPU aggiornato: ...` | `STATO CPU: <nuovo stato>` | cambio di stato CPU |
 | `Processo N spostato in telemetria-protected.slice.` | `PROCESSI PROTETTI SPOSTATI` | protetto trovato in `user.slice` |
 | `cpu.max di user.slice modificato dall'esterno: limite riscritto.` | - | valore cambiato da altri |
 | `Scansione processi: ...` | - | riepilogo di ogni scansione |
 
 I messaggi Telegram passano dal file eventi `*.alarms.log`, come quelli della
 centralina.
+
+Il messaggio `STATO CPU` arriva a ogni cambio di stato, anche con la
+limitazione disattivata, e riporta il limite applicato a `user.slice` (`prima`
+indica quello precedente). All'avvio in stato normale non viene inviato.
 
 ### Requisiti e limiti
 
@@ -772,6 +776,9 @@ log eventi circa ogni secondo. All'avvio la dashboard invia l'elenco dei comandi
   resta in chat come fotografia). Come le altre viste, è sostituito dall'ultima
   vista richiesta; in quel caso riprende l'aggiornamento il messaggio principale.
 - `/allarmi`: mostra gli ultimi dieci eventi del CSV, in ordine di registrazione.
+- `/limitazione`: mostra il livello di limitazione applicato ai processi
+  utente, letto da `user.slice/cpu.max`, quante volte sono stati rallentati e
+  la temperatura del sensore che determina lo stato.
 - `/aiuto` o `/start`: mostra i comandi disponibili.
 
 Le viste riportano l'ora del campione e non interrogano direttamente l'ECC800:

@@ -1188,6 +1188,76 @@ static void test_dashboard_failure_notification(void)
 	CHECK(unlink(path) == 0);
 }
 
+/* /limitazione mostra il limite letto da user.slice/cpu.max e i rallentamenti effettivi. */
+static void test_cpu_limit_command(void)
+{
+	char max_path[] = "/tmp/test-cpu-max-XXXXXX";
+	char stat_path[] = "/tmp/test-cpu-stat-XXXXXX";
+	int max_fd = mkstemp(max_path);
+	int stat_fd = mkstemp(stat_path);
+	CHECK(max_fd >= 0 && stat_fd >= 0);
+	FILE *max_file = fdopen(max_fd, "w");
+	FILE *stat_file = fdopen(stat_fd, "w");
+	CHECK(max_file != NULL && stat_file != NULL);
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	CHECK(ncpu > 0);
+	/* Quota del 90% della capacita totale, come la scriverebbe il daemon. */
+	CHECK(fprintf(max_file, "%ld 100000\n", 90000L * ncpu) > 0);
+	CHECK(fprintf(stat_file, "usage_usec 1\nnr_periods 100\nnr_throttled 12\n"
+		 "throttled_usec 3400000\n") >= 0);
+	CHECK(fclose(max_file) == 0 && fclose(stat_file) == 0);
+	const char *saved_max = cpu_limit_max_path;
+	const char *saved_stat = cpu_limit_stat_path;
+	cpu_limit_max_path = max_path;
+	cpu_limit_stat_path = stat_path;
+
+	int percent = 0;
+	CHECK(parse_cpu_max("max 100000", ncpu, &percent) == 0 && percent == 100);
+	CHECK(parse_cpu_max("360000 100000", 4, &percent) == 0 && percent == 90);
+	CHECK(parse_cpu_max("340000 100000", 4, &percent) == 0 && percent == 85);
+	CHECK(parse_cpu_max("max", 4, &percent) == -1);
+	CHECK(parse_cpu_max("1000 0", 4, &percent) == -1);
+	unsigned long long throttled = 99;
+	unsigned long long usec = 99;
+	parse_cpu_stat("nr_periods 5\nnr_throttled 3\nthrottled_usec 250000\n", &throttled, &usec);
+	CHECK(throttled == 3 && usec == 250000);
+
+	/* Con il campione compare anche la temperatura che determina lo stato. */
+	dashboard_sample_t sample = {0};
+	int sensor = cpu_state_sensor_index();
+	CHECK(sensor >= 0);
+	sample.values[sensor + SYSTEM_METRIC_COUNT].available = 1;
+	strcpy(sample.values[sensor + SYSTEM_METRIC_COUNT].value, "38.950000");
+	strcpy(sample.values[sensor + SYSTEM_METRIC_COUNT].unit, "C");
+	command_context_t context = {.latest = &sample, .have_sample = 1};
+	char reply[DASHBOARD_SIZE];
+	dashboard_view_t view = VIEW_NONE;
+	int is_history = 0;
+	CHECK(prepare_command_reply(&context, "/limitazione", 1, reply, sizeof(reply),
+				    &view, &is_history) == 0);
+	CHECK(view == VIEW_NONE && is_history == 0);
+	CHECK(strstr(reply, "Livello: limitazione media") != NULL);
+	char expected[128];
+	CHECK(snprintf(expected, sizeof(expected), "Processi utente: 90%% (%.2f CPU su %ld)",
+		       0.9 * ncpu, ncpu) > 0);
+	CHECK(strstr(reply, expected) != NULL);
+	CHECK(strstr(reply, "Rallentamenti: 12 volte, 3.40 s") != NULL);
+	CHECK(strstr(reply, "38.95 °C") != NULL);
+	CHECK(strstr(command_help, "/limitazione") != NULL);
+
+	/* Senza cgroup v2 il livello non e disponibile e il comando risponde lo stesso. */
+	cpu_limit_max_path = "/nonexistent/cpu.max";
+	cpu_limit_stat_path = "/nonexistent/cpu.stat";
+	context.have_sample = 0;
+	CHECK(prepare_command_reply(&context, "/limitazione", 2, reply, sizeof(reply),
+				    &view, &is_history) == 0);
+	CHECK(strstr(reply, "Livello: n.d.") != NULL);
+
+	cpu_limit_max_path = saved_max;
+	cpu_limit_stat_path = saved_stat;
+	CHECK(unlink(max_path) == 0 && unlink(stat_path) == 0);
+}
+
 int main(void)
 {
 	test_csv_escaping();
@@ -1201,6 +1271,7 @@ int main(void)
 	test_monitor_event_notifications();
 	test_alarm_history_command();
 	test_live_commands();
+	test_cpu_limit_command();
 	test_http_send_and_edit();
 	test_rate_limit_blocks_all_requests();
 	test_poll_accepts_slow_response();

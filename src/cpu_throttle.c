@@ -250,27 +250,30 @@ int choose_cpu_state (monitor_t *monitor,
 	return EXIT_SUCCESS;
 }
 
-int debug_cpu_state(monitor_t *monitor, const char *timestamp)
+const char *cpu_limit_state_name(cpu_limit_state_t state)
 {
-	const char *state_name;
-	switch (monitor->cpu_state)
+	switch (state)
 	{
 	case CPU_LIMIT_UNKNOWN:
-		state_name = "sconosciuto";
-		break;
+		return "sconosciuto";
 	case CPU_LIMIT_NORMAL:
-		state_name = "normale";
-		break;
+		return "normale";
 	case CPU_LIMIT_LIGHT:
-		state_name = "limitazione leggera";
-		break;
+		return "limitazione leggera";
 	case CPU_LIMIT_MEDIUM:
-		state_name = "limitazione media";
-		break;
+		return "limitazione media";
 	case CPU_LIMIT_HIGH:
-		state_name = "limitazione alta";
-		break;
+		return "limitazione alta";
 	default:
+		return NULL;
+	}
+}
+
+int debug_cpu_state(monitor_t *monitor, const char *timestamp)
+{
+	const char *state_name = cpu_limit_state_name(monitor->cpu_state);
+	if (state_name == NULL)
+	{
 		return report_error(monitor->log, "Stato di limitazione CPU non valido.",
 				    "ERRORE: stato di limitazione CPU non valido");
 	}

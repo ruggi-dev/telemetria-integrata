@@ -29,6 +29,8 @@ typedef struct {
 	alarm_tracker_t alarm_tracker;
 
 	cpu_limit_state_t cpu_state;
+	/* Vero dopo il primo calcolo dello stato CPU della raccolta. */
+	int cpu_state_reported;
 
 	/* Campioni consecutivi saltati per errori locali; azzerato a ogni campione valido. */
 	unsigned int consecutive_failures;

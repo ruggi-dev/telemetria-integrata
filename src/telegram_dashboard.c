@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "fusion_sensors.h"
+#include "cgroup_limit.h"
 #include "telegram_control.h"
 
 #define RESPONSE_SIZE 65536
@@ -36,6 +37,7 @@ static const char command_help[] =
 	"/alimentazione - alimentazione\n"
 	"/sicurezza - sicurezza e UPS\n"
 	"/sistema - CPU e I/O\n"
+	"/limitazione - livello di limitazione CPU\n"
 	"/allarmi - ultimi allarmi\n"
 	"/dashboard - campione completo\n"
 	"/aiuto - questo elenco";
@@ -1717,6 +1719,138 @@ static int is_command(const char *text, const char *command)
 	return next == '\0' || next == '@' || next == ' ' || next == '\t';
 }
 
+/* File del cgroup letti da /limitazione; sostituibili nei test. */
+static const char *cpu_limit_max_path = CGROUP_ROOT_DEFAULT "/" CGROUP_LIMITED_SLICE "/cpu.max";
+static const char *cpu_limit_stat_path = CGROUP_ROOT_DEFAULT "/" CGROUP_LIMITED_SLICE "/cpu.stat";
+
+/**
+ * Legge il contenuto di un piccolo file di sistema.
+ * @return 0 se il file e stato letto, -1 altrimenti.
+ */
+static int read_system_text(const char *path, char *buffer, size_t size)
+{
+	FILE *file = fopen(path, "r");
+	if (file == NULL)
+		return -1;
+	size_t length = fread(buffer, 1, size - 1, file);
+	int failed = ferror(file) != 0;
+	fclose(file);
+	buffer[length] = '\0';
+	return failed ? -1 : 0;
+}
+
+/**
+ * Converte una riga di cpu.max in percentuale della capacita totale della macchina.
+ * @param text Riga "max <periodo>" oppure "<quota> <periodo>".
+ * @param ncpu Numero di CPU online.
+ * @param percent Destinazione della percentuale, arrotondata all'intero.
+ * @return 0 se la riga e valida, -1 altrimenti.
+ */
+static int parse_cpu_max(const char *text, long ncpu, int *percent)
+{
+	char first[32];
+	long period = 0;
+	if (sscanf(text, "%31s %ld", first, &period) != 2 || period <= 0 || ncpu <= 0)
+		return -1;
+	if (strcmp(first, "max") == 0)
+	{
+		*percent = CGROUP_LIMIT_PCT_NORMAL;
+		return 0;
+	}
+	char *end = NULL;
+	long quota = strtol(first, &end, 10);
+	if (quota <= 0 || end == first || *end != '\0')
+		return -1;
+	long long capacity = (long long)period * ncpu;
+	*percent = (int)(((long long)quota * 100 + capacity / 2) / capacity);
+	return 0;
+}
+
+/**
+ * Legge i rallentamenti dal contenuto di user.slice/cpu.stat.
+ * @param throttled Destinazione del numero di volte che i processi sono stati sospesi.
+ * @param usec Destinazione del tempo totale di sospensione in microsecondi.
+ */
+static void parse_cpu_stat(const char *text, unsigned long long *throttled, unsigned long long *usec)
+{
+	const char *count = strstr(text, "nr_throttled ");
+	const char *time = strstr(text, "throttled_usec ");
+	*throttled = count != NULL ? strtoull(count + strlen("nr_throttled "), NULL, 10) : 0;
+	*usec = time != NULL ? strtoull(time + strlen("throttled_usec "), NULL, 10) : 0;
+}
+
+/** Nome del livello di limitazione corrispondente a una percentuale. */
+static const char *cpu_limit_level_name(int percent)
+{
+	if (percent >= CGROUP_LIMIT_PCT_NORMAL)
+		return "nessun limite";
+	if (percent >= CGROUP_LIMIT_PCT_LIGHT)
+		return "limitazione leggera";
+	if (percent >= CGROUP_LIMIT_PCT_MEDIUM)
+		return "limitazione media";
+	return "limitazione alta";
+}
+
+/** Indice, nel catalogo dei sensori, di quello che determina lo stato CPU; -1 se manca. */
+static int cpu_state_sensor_index(void)
+{
+	const cpu_limit_thresholds_t thresholds = CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER;
+	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++)
+	{
+		if (strcmp(sensor_oids[i], thresholds.sensor_oid) == 0)
+			return (int)i;
+	}
+	return -1;
+}
+
+/**
+ * Compone la risposta a /limitazione: livello di limitazione applicato ai
+ * processi utente, rallentamenti effettivi e temperatura di riferimento.
+ * @return 0 se il messaggio e pronto, -1 se lo spazio non e sufficiente.
+ */
+static int format_cpu_limit(char *buffer, size_t size, const dashboard_sample_t *sample,
+			    int have_sample)
+{
+	char text[1024];
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int percent = 0;
+	int have_limit = read_system_text(cpu_limit_max_path, text, sizeof(text)) == 0 &&
+	    parse_cpu_max(text, ncpu, &percent) == 0;
+	size_t used = 0;
+	char value[96];
+	int failed = append_section(buffer, size, &used, "🚦 LIMITAZIONE CPU") != 0;
+	if (!have_limit)
+	{
+		failed = failed || append_row(buffer, size, &used, "Livello", "n.d.", "") != 0;
+	}
+	else
+	{
+		snprintf(value, sizeof(value), "%d%% (%.2f CPU su %ld)", percent,
+			 percent / 100.0 * ncpu, ncpu);
+		failed = failed || append_row(buffer, size, &used, "Livello",
+					      cpu_limit_level_name(percent), "") != 0 ||
+		    append_row(buffer, size, &used, "Processi utente", value, "") != 0;
+	}
+	if (!failed && read_system_text(cpu_limit_stat_path, text, sizeof(text)) == 0)
+	{
+		unsigned long long throttled = 0;
+		unsigned long long usec = 0;
+		parse_cpu_stat(text, &throttled, &usec);
+		snprintf(value, sizeof(value), "%llu volte, %.2f s", throttled, usec / 1000000.0);
+		failed = append_row(buffer, size, &used, "Rallentamenti", value, "") != 0;
+	}
+	if (!failed && have_sample)
+	{
+		int sensor = cpu_state_sensor_index();
+		if (sensor >= 0)
+		{
+			failed = append_value(buffer, size, &used, sensor_labels[sensor],
+					      &sample->values[sensor + SYSTEM_METRIC_COUNT]) != 0;
+		}
+	}
+	return failed ? -1 : 0;
+}
+
 typedef struct {
 	const char *api_base;
 	const char *token;
@@ -1742,6 +1876,7 @@ static int prepare_command_reply(command_context_t *context, const char *message
 	int system_command = is_command(message_text, "/sistema");
 	int history_command = is_command(message_text, "/allarmi");
 	int dashboard_command = is_command(message_text, "/dashboard");
+	int limit_command = is_command(message_text, "/limitazione");
 	int help_command = is_command(message_text, "/aiuto") ||
 			   is_command(message_text, "/start");
 	if (temperature_command)
@@ -1795,6 +1930,10 @@ static int prepare_command_reply(command_context_t *context, const char *message
 			return format_dashboard(reply, reply_size, context->latest);
 		}
 		return copy_text(reply, reply_size, "Campione non ancora disponibile.");
+	}
+	if (limit_command)
+	{
+		return format_cpu_limit(reply, reply_size, context->latest, context->have_sample);
 	}
 	if (help_command)
 	{

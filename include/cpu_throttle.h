@@ -9,6 +9,8 @@ int contains_ignore_case(const char *haystack, const char *needle);
 int temperature_alarm_is_active(monitor_t *monitor);
 int enforce_missing_sensor_policy(monitor_t *monitor);
 int choose_cpu_state(monitor_t *monitor, const fusion_module_metrics_t *metrics, const char *timestamp);
+/* Nome dello stato CPU ("normale", "limitazione leggera", ...); NULL se non valido. */
+const char *cpu_limit_state_name(cpu_limit_state_t state);
 int debug_cpu_state(monitor_t *monitor, const char *timestamp);
 int update_cpu_state(monitor_t *monitor, const fusion_module_metrics_t *metrics, const char *timestamp);
 
