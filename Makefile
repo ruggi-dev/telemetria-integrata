@@ -103,12 +103,12 @@ MIB_SRC    ?= $(HOME)/MIB
 install: all
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(SYSCONFDIR) $(DESTDIR)$(UNITDIR)
 	install -m 755 $(DAEMON_TARGET) $(TELEGRAM_TARGET) $(DESTDIR)$(PREFIX)/bin/
-	install -m 644 scripts/systemd/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/
-	install -m 644 scripts/systemd/fusionmodule-daemon.service $(DESTDIR)$(UNITDIR)/
+	install -m 644 packaging/systemd/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/
+	install -m 644 packaging/systemd/fusionmodule-daemon.service $(DESTDIR)$(UNITDIR)/
 	test -e $(DESTDIR)$(SYSCONFDIR)/whitelist.conf || \
-		install -m 644 scripts/whitelist.conf $(DESTDIR)$(SYSCONFDIR)/whitelist.conf
+		install -m 644 packaging/telemetria/whitelist.conf $(DESTDIR)$(SYSCONFDIR)/whitelist.conf
 	test -e $(DESTDIR)$(SYSCONFDIR)/env || \
-		install -m 600 scripts/systemd/env.example $(DESTDIR)$(SYSCONFDIR)/env
+		install -m 600 packaging/telemetria/env.example $(DESTDIR)$(SYSCONFDIR)/env
 	if [ -d "$(MIB_SRC)" ]; then \
 		install -d $(DESTDIR)$(PREFIX)/share/telemetria/mib && \
 		cp -r "$(MIB_SRC)"/. $(DESTDIR)$(PREFIX)/share/telemetria/mib/; fi

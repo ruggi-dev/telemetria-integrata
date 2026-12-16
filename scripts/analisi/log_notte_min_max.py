@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "output" / "fusionmodule-daemon_2026-11-30_16-56-15_2ycE6v.csv"
 START = datetime(2026, 11, 30, 22, 0, 0)
 END = datetime(2026, 12, 1, 6, 0, 0)
-OUTPUT = ROOT / "output" / "analisi" / "log_notte_min_max_2026-11-30_2026-12-01.log"
+OUTPUT = Path(__file__).with_name("log_notte_min_max_2026-11-30_2026-12-01.log")
 
 
 def main():

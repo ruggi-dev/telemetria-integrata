@@ -95,9 +95,16 @@ make clean
 make
 ```
 
-I sorgenti C sono in `src/`, gli header in `include/`, lo script Bash originale
-in `scripts/`, i test in `tests/` e i CSV generati in `output/`. Gli eseguibili
-compilati vengono collocati in `build/`.
+I sorgenti C sono in `src/`, gli header in `include/` e i test in `tests/`. Gli
+eseguibili compilati vengono collocati in `build/` e i CSV generati dal daemon
+in `output/`. Le altre cartelle hanno queste funzioni:
+
+| Cartella | Contenuto |
+|---|---|
+| `scripts/` | strumenti ausiliari: `ecc-check` (lettura SNMP dei sensori) e `csv_analysis.py` (statistiche di un CSV) |
+| `scripts/analisi/` | analisi già fatte sui CSV del daemon: script Python e relativi risultati |
+| `packaging/systemd/` | unit del daemon e slice protetta, copiate da `make install` in `/etc/systemd/system` |
+| `packaging/telemetria/` | modelli di `whitelist.conf` e `env`, copiati da `make install` in `/etc/telemetria` |
 
 ### Struttura dei sorgenti
 
