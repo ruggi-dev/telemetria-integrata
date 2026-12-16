@@ -26,6 +26,8 @@ typedef struct {
 	int check_only;
 	const char *whitelist_path;
 	int process_limit_dry_run;
+	int process_limit;
+	const char *cgroup_root;
 } program_options_t;
 
 typedef enum
@@ -40,7 +42,9 @@ typedef enum
 enum {
 	OPTION_CHECK = 256,
 	OPTION_WHITELIST,
-	OPTION_PROCESS_LIMIT_DRY_RUN
+	OPTION_PROCESS_LIMIT_DRY_RUN,
+	OPTION_PROCESS_LIMIT,
+	OPTION_CGROUP_ROOT
 };
 
 void print_usage(const char *program);

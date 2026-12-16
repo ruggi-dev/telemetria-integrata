@@ -30,6 +30,7 @@
 #include "options.h"
 #include "startup.h"
 #include "telegram_launcher.h"
+#include "cgroup_limit.h"
 
 /**
  * Configura il monitor, apre le risorse e avvia la raccolta delle metriche.
@@ -55,6 +56,8 @@ int main(int argc, char **argv)
 		.check_only = 0,
 		.whitelist_path = PROCESS_WHITELIST_DEFAULT_PATH,
 		.process_limit_dry_run = 0,
+		.process_limit = 0,
+		.cgroup_root = CGROUP_ROOT_DEFAULT,
 	};
 
 	options_result_t parsed = parse_options(argc, argv, &options);
@@ -78,6 +81,11 @@ int main(int argc, char **argv)
 
 	if (options.check_only) {
 		return run_check(&options);
+	}
+
+	if (options.process_limit && geteuid() != 0) {
+		fprintf(stderr, "--process-limit richiede i privilegi di root.\n");
+		return EXIT_FAILURE;
 	}
 
 	printf("pid:%d \n", getpid());
@@ -147,6 +155,22 @@ int main(int argc, char **argv)
 
 	print_output_paths(csv_path, &log, events_path);
 
+	/*
+	 * Whitelist e limitazione prima di avviare telegram-dashboard: il daemon
+	 * si sposta nella slice protetta e il figlio la eredita.
+	 */
+	process_whitelist_t whitelist = {0};
+	int whitelist_loaded = 0;
+	if (options.process_limit_dry_run || options.process_limit)
+	{
+		whitelist_loaded = whitelist_load(options.whitelist_path, &whitelist, &log) == 0;
+	}
+	const char *limit_root = NULL;
+	if (options.process_limit)
+	{
+		limit_root = cgroup_limit_setup("/proc", options.cgroup_root, whitelist_loaded, &log);
+	}
+
 	if (options.enable_telegram_monitor)
 	{
 		int telegram_status = launch_telegram_monitor(&resources, csv_path, &log);
@@ -164,13 +188,9 @@ int main(int argc, char **argv)
 		.duration = options.duration,
 		.cpu_state = CPU_LIMIT_UNKNOWN,
 	};
-	/* Primo passo della limitazione: solo classificazione nel log, nessun limite. */
-	process_whitelist_t whitelist = {0};
-	if (options.process_limit_dry_run &&
-	    whitelist_load(options.whitelist_path, &whitelist, &log) == 0)
-	{
-		monitor.whitelist = &whitelist;
-	}
+	monitor.whitelist = whitelist_loaded ? &whitelist : NULL;
+	monitor.cgroup_root = limit_root;
+	monitor.applied_limit_pct = limit_root != NULL ? CGROUP_LIMIT_PCT_NORMAL : -1;
 
 	int prepare_status = prepare_monitor(&monitor);
 	if (prepare_status != EXIT_SUCCESS)
@@ -194,6 +214,13 @@ int main(int argc, char **argv)
 	/* Il thread va fermato prima che release_resources chiuda la sessione SNMP. */
 	snmp_reader_stop(&snmp_reader);
 	monitor.reader = NULL;
+
+	/* Nessun limite deve sopravvivere al daemon. */
+	if (monitor.cgroup_root != NULL)
+	{
+		cgroup_limit_apply(monitor.cgroup_root, CGROUP_LIMIT_PCT_NORMAL, &log);
+		monitor.cgroup_root = NULL;
+	}
 
 	monitor.whitelist = NULL;
 	whitelist_free(&whitelist);

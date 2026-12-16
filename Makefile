@@ -1,4 +1,4 @@
-# Telemetria integrata: fusionmodule-daemon e telegram-dashboard.
+# Telemetria integrata: fusionmoduled e telegram-dashboard.
 # Variabili sovrascrivibili da riga di comando, es.: make CFLAGS='-O0 -g'
 
 CC       ?= gcc
@@ -24,7 +24,7 @@ TELEGRAM_LIBS    := $(shell $(PKG_CONFIG) --libs libcurl json-c)
 BUILD_DIR = build
 OBJ_DIR   = $(BUILD_DIR)/obj
 
-DAEMON_TARGET        = $(BUILD_DIR)/fusionmodule-daemon
+DAEMON_TARGET        = $(BUILD_DIR)/fusionmoduled
 FUSION_TEST_TARGET   = $(BUILD_DIR)/test-fusionmodule
 TELEGRAM_TARGET      = $(BUILD_DIR)/telegram-dashboard
 TELEGRAM_TEST_TARGET = $(BUILD_DIR)/test-telegram-dashboard
@@ -37,8 +37,8 @@ MODULE_SRCS = src/signals.c src/time_utils.c src/alarms.c src/csv_writer.c \
 COMMON_SRCS = src/cli.c src/metrics.c src/daemon_log.c src/snmp_oid.c
 LIB_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(MODULE_SRCS) $(COMMON_SRCS))
 
-DAEMON_OBJS        = $(OBJ_DIR)/fusionmodule_daemon.o $(OBJ_DIR)/snmp_metrics.o $(LIB_OBJS)
-# Il test include fusionmodule_daemon.c e snmp_metrics.c (main rinominato, mock SNMP).
+DAEMON_OBJS        = $(OBJ_DIR)/fusionmoduled.o $(OBJ_DIR)/snmp_metrics.o $(LIB_OBJS)
+# Il test include fusionmoduled.c e snmp_metrics.c (main rinominato, mock SNMP).
 FUSION_TEST_OBJS   = $(OBJ_DIR)/test_fusionmodule.o $(LIB_OBJS)
 TELEGRAM_OBJS      = $(OBJ_DIR)/telegram_dashboard.o
 # Il test include telegram_dashboard.c.
@@ -46,11 +46,11 @@ TELEGRAM_TEST_OBJS = $(OBJ_DIR)/test_telegram_dashboard.o
 
 ALL_OBJS = $(DAEMON_OBJS) $(FUSION_TEST_OBJS) $(TELEGRAM_OBJS) $(TELEGRAM_TEST_OBJS)
 
-.PHONY: all clean install uninstall test check fusionmodule-daemon telegram-dashboard test-telegram-dashboard
+.PHONY: all clean install uninstall test check fusionmoduled telegram-dashboard test-telegram-dashboard
 
 all: $(DAEMON_TARGET) $(TELEGRAM_TARGET)
 
-fusionmodule-daemon: $(DAEMON_TARGET)
+fusionmoduled: $(DAEMON_TARGET)
 telegram-dashboard: $(TELEGRAM_TARGET)
 
 test: $(FUSION_TEST_TARGET)
@@ -104,7 +104,7 @@ install: all
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(SYSCONFDIR) $(DESTDIR)$(UNITDIR)
 	install -m 755 $(DAEMON_TARGET) $(TELEGRAM_TARGET) $(DESTDIR)$(PREFIX)/bin/
 	install -m 644 packaging/systemd/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/
-	install -m 644 packaging/systemd/fusionmodule-daemon.service $(DESTDIR)$(UNITDIR)/
+	install -m 644 packaging/systemd/fusionmoduled.service $(DESTDIR)$(UNITDIR)/
 	test -e $(DESTDIR)$(SYSCONFDIR)/whitelist.conf || \
 		install -m 644 packaging/telemetria/whitelist.conf $(DESTDIR)$(SYSCONFDIR)/whitelist.conf
 	test -e $(DESTDIR)$(SYSCONFDIR)/env || \
@@ -114,8 +114,8 @@ install: all
 		cp -r "$(MIB_SRC)"/. $(DESTDIR)$(PREFIX)/share/telemetria/mib/; fi
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/fusionmodule-daemon $(DESTDIR)$(PREFIX)/bin/telegram-dashboard
-	rm -f $(DESTDIR)$(UNITDIR)/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/fusionmodule-daemon.service
+	rm -f $(DESTDIR)$(PREFIX)/bin/fusionmoduled $(DESTDIR)$(PREFIX)/bin/telegram-dashboard
+	rm -f $(DESTDIR)$(UNITDIR)/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/fusionmoduled.service
 
 clean:
 	rm -rf $(BUILD_DIR)

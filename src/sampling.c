@@ -216,19 +216,26 @@ int skip_sample(monitor_t *monitor, const char *reason)
  * Non fa nulla se il file eventi non e aperto.
  * @return EXIT_SUCCESS, oppure EXIT_FAILURE in caso di errore di scrittura.
  */
-static int write_monitor_event(monitor_t *monitor, const char *timestamp,
-			       const char *state, const char *detail)
+static int write_monitor_event_from(monitor_t *monitor, const char *timestamp,
+				    const char *source, const char *state, const char *detail)
 {
 	if (monitor->events == NULL) {
 		return EXIT_SUCCESS;
 	}
 	int written = fprintf(monitor->events,
-			      "Monitoraggio ECC800: %s | CENTRALINA | %s | %s\n",
-			      timestamp, state, detail);
+			      "Monitoraggio ECC800: %s | %s | %s | %s\n",
+			      timestamp, source, state, detail);
 	if (written < 0 || fflush(monitor->events) != 0) {
 		return EXIT_FAILURE;
 	}
 	return EXIT_SUCCESS;
+}
+
+/* Evento della centralina: stesso formato, sorgente "CENTRALINA". */
+static int write_monitor_event(monitor_t *monitor, const char *timestamp,
+			       const char *state, const char *detail)
+{
+	return write_monitor_event_from(monitor, timestamp, "CENTRALINA", state, detail);
 }
 
 int track_snmp_status(monitor_t *monitor, const char *timestamp, int snmp_status)
@@ -281,7 +288,7 @@ int track_snmp_status(monitor_t *monitor, const char *timestamp, int snmp_status
  * campione e ai cambi di stato scrive anche una riga per processo.
  * Un errore di scansione viene solo registrato: il daemon continua.
  */
-static void scan_processes_if_due(monitor_t *monitor, int state_changed)
+static void scan_processes_if_due(monitor_t *monitor, int state_changed, const char *timestamp)
 {
 	if (monitor->whitelist == NULL)
 		return;
@@ -296,9 +303,51 @@ static void scan_processes_if_due(monitor_t *monitor, int state_changed)
 	monitor->process_scan_done = 1;
 	const char *proc_root = monitor->proc_root != NULL ? monitor->proc_root : "/proc";
 	process_scan_summary_t summary;
+	/* Un daemon-reload di systemd puo riportare cpu.max a "max": si ricontrolla. */
+	if (monitor->cgroup_root != NULL && monitor->applied_limit_pct > 0 &&
+	    !cgroup_limit_is_applied(monitor->cgroup_root, monitor->applied_limit_pct)) {
+		daemon_log_write(monitor->log, "cpu.max di " CGROUP_LIMITED_SLICE
+				 " modificato dall'esterno: limite riscritto.");
+		cgroup_limit_apply(monitor->cgroup_root, monitor->applied_limit_pct, monitor->log);
+	}
+
 	if (process_scan(proc_root, monitor->whitelist, &summary, monitor->log,
-			 first_scan || state_changed) != 0)
+			 first_scan || state_changed, monitor->cgroup_root) != 0) {
 		daemon_log_write(monitor->log, "Scansione dei processi non riuscita.");
+		return;
+	}
+	if (summary.moved_count > 0) {
+		char detail[192];
+		snprintf(detail, sizeof(detail), "%zu processi in whitelist spostati da "
+			 CGROUP_LIMITED_SLICE " in " CGROUP_PROTECTED_SLICE, summary.moved_count);
+		write_monitor_event_from(monitor, timestamp, "LIMITE CPU",
+					 "PROCESSI PROTETTI SPOSTATI", detail);
+	}
+}
+
+/**
+ * Con --process-limit scrive in user.slice/cpu.max la percentuale dello stato
+ * CPU corrente, solo se diversa dall'ultima scritta. Se la scrittura fallisce
+ * applied_limit_pct non cambia e si riprova al campione successivo.
+ * @return EXIT_SUCCESS, oppure EXIT_FAILURE se il file eventi non e scrivibile.
+ */
+static int apply_cpu_limit_if_changed(monitor_t *monitor, const char *timestamp)
+{
+	if (monitor->cgroup_root == NULL)
+		return EXIT_SUCCESS;
+	int pct = get_cpu_limit_percentage(monitor->cpu_state);
+	if (pct == monitor->applied_limit_pct)
+		return EXIT_SUCCESS;
+	if (cgroup_limit_apply(monitor->cgroup_root, pct, monitor->log) != 0)
+		return EXIT_SUCCESS; /* gia nel log; nuovo tentativo al prossimo campione */
+	int previous = monitor->applied_limit_pct;
+	monitor->applied_limit_pct = pct;
+	char detail[128];
+	snprintf(detail, sizeof(detail), CGROUP_LIMITED_SLICE " al %d%% (prima %d%%)", pct, previous);
+	return write_monitor_event_from(monitor, timestamp, "LIMITE CPU",
+					pct == CGROUP_LIMIT_PCT_NORMAL ? "LIMITE CPU RIMOSSO"
+								       : "LIMITE CPU APPLICATO",
+					detail);
 }
 
 /**
@@ -366,7 +415,10 @@ int take_sample(monitor_t *monitor)
 	if (choose_state_status != EXIT_SUCCESS) {
 		return EXIT_FAILURE;
 	}
-	scan_processes_if_due(monitor, monitor->cpu_state != state_before_update);
+	if (apply_cpu_limit_if_changed(monitor, timestamp) != EXIT_SUCCESS) {
+		return EXIT_FAILURE;
+	}
+	scan_processes_if_due(monitor, monitor->cpu_state != state_before_update, timestamp);
 	
 
 	alarm_counts_t alarm_counts = count_alarm_levels(monitor->alarm_tracker.alarms,

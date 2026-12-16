@@ -59,9 +59,9 @@ verificato con un socket UDP locale. Per il daemon e i test SNMP serve il MIB
 Huawei in `$HOME/MIB`; per il daemon si può scegliere un'altra directory con
 `-M`, mentre per i test si usa `ECC_MIB_DIR`.
 
-Il Makefile crea `build/fusionmodule-daemon` e `build/telegram-dashboard`.
+Il Makefile crea `build/fusionmoduled` e `build/telegram-dashboard`.
 Per compilare solo il daemon, senza le librerie Telegram, usare
-`make fusionmodule-daemon`; per la sola dashboard `make telegram-dashboard`.
+`make fusionmoduled`; per la sola dashboard `make telegram-dashboard`.
 
 Ogni sorgente viene compilato in un file oggetto in `build/obj/`. Le
 dipendenze dagli header sono generate in automatico (`-MMD -MP`), quindi dopo
@@ -113,7 +113,7 @@ proprio header `include/<modulo>.h`.
 
 | File | Contenuto |
 |---|---|
-| `fusionmodule_daemon.c` | `main`: sequenza di avvio, campionamento e arresto |
+| `fusionmoduled.c` | `main`: sequenza di avvio, campionamento e arresto |
 | `options.c` | opzioni da riga di comando e variabili d'ambiente, `--help`, validazione e configurazione SNMP |
 | `startup.c` | percorsi di CSV ed eventi, apertura e chiusura delle risorse, modalità `--check` |
 | `signals.c` | gestione di `SIGINT`/`SIGTERM` (flag `stopping`) e `report_error` |
@@ -125,7 +125,8 @@ proprio header `include/<modulo>.h`.
 | `telegram_launcher.c` | avvio e arresto del processo `telegram-dashboard` |
 | `snmp_metrics.c`, `snmp_oid.c` | sessione SNMPv3, lettura di sensori e allarmi ECC800 |
 | `metrics.c` | contatori CPU e I/O da `/proc` |
-| `process_scan.c` | whitelist e classificazione dei processi per la limitazione CPU (solo prova) |
+| `process_scan.c` | whitelist, classificazione dei processi e spostamento dei protetti trovati in `user.slice` |
+| `cgroup_limit.c` | limite CPU su `user.slice/cpu.max`, slice protetta, controlli di avvio |
 | `daemon_log.c` | log del daemon |
 | `cli.c` | conversione dei valori numerici delle opzioni |
 | `telegram_dashboard.c` | programma separato della dashboard Telegram |
@@ -146,7 +147,7 @@ e le credenziali corrispondenti alla configurazione ECC800, ad esempio:
 # Tutte le variabili vanno esportate (export) nella stessa shell che avvia il
 # daemon: una variabile senza export non è visibile al programma.
 # Le variabili SNMP_DORADO_HOST, DORADO_SNMP_AUTH_PASS e DORADO_SNMP_PRIV_PASS
-# riguardano lo storage Dorado e non sono lette da fusionmodule-daemon.
+# riguardano lo storage Dorado e non sono lette da fusionmoduled.
 # Non salvare le password reali nel repository.
 export SNMP_USER='utente-snmp'
 export SNMP_AUTH_PROTO='SHA256'
@@ -159,7 +160,7 @@ read -rs -p 'Password autenticazione SNMP: ' ECC800_SNMP_AUTH_PASS; printf '\n'
 read -rs -p 'Password cifratura SNMP: ' ECC800_SNMP_PRIV_PASS; printf '\n'
 export ECC800_SNMP_AUTH_PASS ECC800_SNMP_PRIV_PASS
 
-./build/fusionmodule-daemon
+./build/fusionmoduled
 ```
 
 Sostituisci indirizzo, utente e protocolli con quelli configurati sulla tua
@@ -189,7 +190,7 @@ Il processo rimane in primo piano e termina con `Ctrl+C` o `SIGTERM`.
 ### Opzioni
 
 ```text
-fusionmodule-daemon [opzioni] [agente]
+fusionmoduled [opzioni] [agente]
 ```
 
 L'agente si indica come argomento posizionale oppure con `-H`
@@ -218,6 +219,8 @@ L'agente si indica come argomento posizionale oppure con `-H`
 | `--check`                  | verifica la connessione e la lettura dei sensori, poi esce | - |
 | `--whitelist file`         | whitelist dei processi protetti (predefinita `/etc/telemetria/whitelist.conf`) | - |
 | `--process-limit-dry-run`  | classifica i processi e scrive il risultato nel log, senza limitare nulla | - |
+| `--process-limit`          | limita la CPU di `user.slice` in base allo stato CPU (richiede root; esclusiva con la precedente) | - |
+| `--cgroup-root dir`        | radice dei cgroup v2 (predefinita `/sys/fs/cgroup`) | - |
 | `-V`, `--version`          | mostra la versione ed esce | - |
 | `-h`, `--help`             | mostra l'aiuto | - |
 
@@ -230,13 +233,13 @@ Non crea CSV, log, file eventi né dashboard Telegram. Esce con 0 se tutti i
 sensori sono stati letti, con 1 altrimenti:
 
 ```bash
-./build/fusionmodule-daemon --check
+./build/fusionmoduled --check
 ```
 
 Ad esempio, per raccogliere per un minuto con un campione ogni cinque secondi:
 
 ```bash
-./build/fusionmodule-daemon -i 5 -d 60
+./build/fusionmoduled -i 5 -d 60
 ```
 
 La durata decorre dalla lettura iniziale dei contatori locali. Un campione
@@ -255,7 +258,7 @@ make
 sudo make install MIB_SRC=$HOME/MIB
 sudo nano /etc/telemetria/env        # credenziali SNMP e Telegram (0600)
 sudo systemctl daemon-reload
-sudo systemctl enable --now fusionmodule-daemon
+sudo systemctl enable --now fusionmoduled
 systemd-cgls -u telemetria-protected.slice
 ```
 
@@ -266,46 +269,238 @@ non esistono già, `/etc/telemetria/whitelist.conf` e `/etc/telemetria/env`.
 CSV e log finiscono in `/var/lib/telemetria/output/`.
 `sudo make uninstall` rimuove binari e unit, non la configurazione.
 
-## Classificazione dei processi (prova)
+## Limitazione CPU dei processi utente
 
-Primo passo della limitazione dei processi non critici in base allo stato CPU.
-Con `--process-limit-dry-run` il daemon legge una whitelist, scansiona `/proc`
-e scrive nel log quali processi proteggerebbe e quali limiterebbe.
-**Nessun processo viene spostato e nessun limite viene applicato.** Senza
-l'opzione il daemon si comporta come prima e non legge la whitelist.
+Quando la temperatura del sensore `hwTempHumTempSensor.4123` sale, il daemon
+riduce la CPU che possono usare **i processi degli utenti** (sessioni ssh,
+xrdp, desktop, comandi lanciati a mano). I servizi di sistema, il daemon stesso
+e i processi in whitelist non vengono mai limitati.
 
-### Whitelist
+La funzione si attiva con `--process-limit` (già presente nel servizio
+installato da `make install`). Senza l'opzione il daemon non tocca i cgroup.
 
-File di testo, una regola per riga; `#` inizia un commento:
+### Modello: cosa viene limitato
+
+Su Linux con cgroup v2 systemd organizza tutti i processi in un albero sotto
+`/sys/fs/cgroup`. Il daemon usa questo albero così com'è e scrive in **un solo
+file**: `user.slice/cpu.max`.
 
 ```text
-unit dbus.service                     # unit systemd (dal cgroup del processo)
+/sys/fs/cgroup
+├── init.scope                   PID 1: mai toccato
+├── system.slice                 servizi (sshd, journald, cron, ...): mai limitata
+├── telemetria.slice             contiene solo la slice protetta
+│   └── telemetria-protected.slice   mai limitata; al suo interno due cgroup:
+│       ├── fusionmoduled.service    il daemon e telegram-dashboard
+│       └── protected-processes      i processi in whitelist spostati dal daemon
+└── user.slice                   tutte le sessioni degli utenti: LIMITATA
+    └── user-1000.slice
+        ├── session-3.scope      login ssh / xrdp / tty e i comandi lanciati
+        └── user@1000.service    applicazioni del desktop
+```
+
+systemd colloca ogni slice dentro la slice del prefisso del nome, quindi
+`telemetria-protected.slice` sta in
+`/sys/fs/cgroup/telemetria.slice/telemetria-protected.slice/` e non alla radice
+dell'albero.
+
+I processi non possono stare direttamente nel cgroup di una slice: se systemd
+tiene attivi dei controller per i suoi figli (`memory`, `pids`), il kernel li
+rifiuta. Il daemon sposta quindi i processi protetti in `protected-processes`,
+un cgroup foglia dentro la slice protetta, e lo crea al bisogno.
+
+Non è il daemon a scegliere i singoli processi da limitare: li sceglie systemd
+quando li avvia. Un processo che nasce in una sessione utente finisce in
+`user.slice` ed è limitato **dal primo istante**, senza attendere scansioni.
+Un servizio avviato da systemd finisce in `system.slice` e resta libero.
+
+| Dove sta il processo | Chi ce lo mette | Limitato? |
+| --- | --- | --- |
+| `system.slice` | systemd all'avvio del servizio | no |
+| `telemetria-protected.slice` | unit del daemon, oppure il daemon stesso | no |
+| `user.slice` | systemd-logind al login dell'utente | sì |
+| `init.scope`, thread del kernel | kernel / systemd | no, mai toccati |
+
+Per far girare un programma senza limiti va avviato come servizio, non dalla
+sessione: ad esempio `sudo systemd-run --unit=mio-job /percorso/programma`,
+oppure con un file `.service`. In alternativa va aggiunto alla whitelist (vedi
+sotto).
+
+L'albero reale si vede con `systemd-cgls`; il cgroup di un processo con
+`cat /proc/<pid>/cgroup`, con `self` al posto di `<pid>`ci si riferisce al processo stesso che lancia il comando .
+
+### Quote per stato
+
+Lo stato CPU è calcolato a ogni campione da `src/cpu_throttle.c` (soglie con
+isteresi descritte più avanti, override degli allarmi di temperatura e
+politica del sensore assente). Ogni stato corrisponde a una percentuale della
+capacità **totale** della macchina:
+
+| Stato CPU | Percentuale | `cpu.max` con 4 CPU |
+| --- | --- | --- |
+| sconosciuto / normale | 100% | `max 100000` (nessun limite) |
+| limitazione leggera | 95% | `380000 100000` |
+| limitazione media | 90% | `360000 100000` |
+| limitazione alta | 85% | `340000 100000` |
+
+Le percentuali sono le costanti `CGROUP_LIMIT_PCT_*` in
+`include/cgroup_limit.h`.
+
+Come si legge `cpu.max`: `<quota> <periodo>` in microsecondi. In ogni periodo
+di 100 ms tutti i processi di `user.slice` insieme possono usare al massimo
+`quota` µs di CPU, sommando tutti i core. La quota vale
+`periodo / 100 × percentuale × numero di CPU` (`sysconf(_SC_NPROCESSORS_ONLN)`).
+Esempio: con 4 CPU e limitazione alta le sessioni utente possono usare al
+massimo 3,4 core equivalenti; il resto resta ai servizi.
+
+Il limite è un **tetto**, non una riserva: finché gli utenti usano meno della
+quota non cambia nulla. Quando la superano, il kernel sospende i loro processi
+fino al periodo successivo (throttling), quindi rallentano ma non vengono
+terminati.
+
+### Whitelist: sicurezza contro la limitazione
+
+La whitelist non decide chi viene limitato (lo decidono le slice), ma
+garantisce che i processi elencati **non restino mai limitati**.
+
+A ogni scansione il daemon cerca i processi protetti (che corrispondono a una
+regola) il cui cgroup inizia con `/user.slice/`. Con `--process-limit` li
+sposta nel cgroup `protected-processes`, dentro `telemetria-protected.slice`,
+scrivendo il loro PID in
+`/sys/fs/cgroup/telemetria.slice/telemetria-protected.slice/protected-processes/cgroup.procs`,
+lo scrive nel log e lo segnala su Telegram. Esempio tipico:
+`telegram-dashboard` o uno strumento di diagnostica lanciati a mano da una shell.
+
+Regole della sicurezza:
+
+- vengono spostati **solo** i processi protetti che si trovano in `user.slice`;
+  quelli in `system.slice` sono già al sicuro e non vengono toccati, così non
+  si interferisce con la gestione dei servizi di systemd;
+- i processi limitabili e quelli esclusi (PID 1, thread del kernel) non vengono
+  mai spostati;
+- lo spostamento è definitivo: un processo spostato resta nella slice protetta
+  fino alla sua fine, anche quando lo stato torna normale;
+- i figli creati **dopo** lo spostamento nascono nella slice protetta; quelli
+  già esistenti vengono spostati alla scansione successiva solo se
+  corrispondono anche loro a una regola;
+- un processo nato in `user.slice` resta limitato fino alla scansione
+  successiva (al massimo `PROCESS_SCAN_EVERY_SAMPLES` campioni, cioè 10);
+- se il processo termina durante lo spostamento (`ESRCH`) non è un errore.
+
+#### Formato del file
+
+Una regola per riga; `#` inizia un commento:
+
+```text
+unit dbus.service                       # unit systemd (dal cgroup del processo)
 exe  /usr/local/bin/telegram-dashboard  # percorso assoluto dell'eseguibile reale
-unit xrdp-sesman.service inherit no   # protegge il servizio ma non i processi figli
+unit xrdp-sesman.service inherit no     # protegge il servizio ma non i figli
 ```
 
 - `unit` confronta la unit systemd ricavata da `/proc/<pid>/cgroup`
-  (ultimo componente `.service`, altrimenti `.scope`).
+  (ultimo componente `.service`, altrimenti `.scope`). Vale solo fuori da
+  `user.slice`: lì il nome appartiene a una sessione o a un'unit del gestore
+  utente, che può avere lo stesso nome di un servizio di sistema (per esempio
+  il `dbus.service` della sessione desktop).
 - `exe` confronta il percorso reale in `/proc/<pid>/exe`.
 - `inherit no`: un figlio con la stessa unit o lo stesso eseguibile del padre
-  resta limitabile (utile per non proteggere le sessioni desktop di xrdp).
+  resta limitabile. Serve per `xrdp-sesman`: il servizio è protetto, le
+  sessioni desktop che apre no.
 - Il nome del processo non viene mai usato, perché qualsiasi utente può
   cambiarlo.
-- Una riga non valida viene ignorata e segnalata nel log con il suo numero; se
-  il file manca, la classificazione viene disattivata e il daemon continua.
+- Una riga non valida viene ignorata e segnalata nel log con il suo numero.
 
-Il file deve appartenere a root e non essere scrivibile dall'utente del daemon:
+La whitelist di esempio è [packaging/telemetria/whitelist.conf](packaging/telemetria/whitelist.conf);
+`make install` la copia in `/etc/telemetria/whitelist.conf` solo se non esiste.
+Il file deve appartenere a root e non essere scrivibile da altri:
 
 ```bash
-sudo mkdir -p /etc/telemetria
-sudo cp whitelist.conf /etc/telemetria/whitelist.conf
+sudo chown root:root /etc/telemetria/whitelist.conf
 sudo chmod 644 /etc/telemetria/whitelist.conf
 ```
 
-### Avvio e risultato
+Se la whitelist manca o non è leggibile, **la limitazione non viene attivata**:
+senza l'elenco dei processi da proteggere non si limita nulla.
+
+### Il daemon non viene mai limitato
+
+- Installato come servizio, il daemon parte con
+  `Slice=telemetria-protected.slice` e non passa mai da `user.slice`.
+- Avviato a mano da una shell (`sudo ./build/fusionmoduled
+  --process-limit`), il daemon nasce nella sessione dell'utente, quindi in
+  `user.slice`. All'avvio legge `/proc/self/cgroup` e si sposta da solo nella
+  slice protetta.
+- Lo spostamento avviene **prima** di avviare `telegram-dashboard`: il figlio
+  nasce già nella slice protetta.
+- Se lo spostamento fallisce, la limitazione non viene attivata.
+- La whitelist contiene comunque `unit fusionmoduled.service`,
+  `exe /usr/local/bin/fusionmoduled` ed
+  `exe /usr/local/bin/telegram-dashboard` come ulteriore controllo.
+
+### Avvio
+
+Con `--process-limit` il daemon esegue questi controlli, in quest'ordine:
+
+1. **root**: se `geteuid() != 0` stampa un errore ed esce subito;
+2. **opzioni**: `--process-limit` e `--process-limit-dry-run` insieme sono un
+   errore;
+3. **whitelist**: deve essere caricata;
+4. **cgroup v2**: `user.slice/cpu.max` deve essere scrivibile e il cgroup
+   `protected-processes` deve poter essere creato dentro
+   `telemetria.slice/telemetria-protected.slice`;
+5. **auto-protezione** del daemon, come sopra;
+6. **ripristino iniziale**: scrive `max 100000` in `user.slice/cpu.max`, così
+   un limite rimasto da un arresto anomalo precedente viene cancellato;
+7. solo ora avvia `telegram-dashboard` e il ciclo di campionamento.
+
+Se un controllo dal 3 al 6 fallisce il daemon **non si ferma**: scrive il
+motivo nel log (`Limitazione CPU disattivata: ...`) e continua a monitorare
+senza applicare limiti. Con tutti i controlli superati il log contiene
+`Limitazione CPU attiva su /sys/fs/cgroup/user.slice.`
+
+### Durante il funzionamento
+
+A ogni campione:
+
+1. `update_cpu_state()` calcola lo stato CPU dalla temperatura;
+2. il daemon converte lo stato in percentuale;
+3. se la percentuale è diversa dall'ultima scritta con successo, scrive il
+   nuovo valore in `user.slice/cpu.max`, lo annota nel log e lo segnala su
+   Telegram;
+4. se la scrittura fallisce, il valore precedente resta valido e il daemon
+   riprova al campione successivo, senza fermarsi.
+
+A ogni scansione dei processi (primo campione, ogni 10 campioni e a ogni cambio
+di stato):
+
+1. il daemon rilegge `user.slice/cpu.max`; se il valore è stato cambiato
+   dall'esterno (ad esempio un `systemctl daemon-reload` può riportarlo a
+   `max`), lo riscrive e lo annota nel log;
+2. classifica i processi e sposta i protetti trovati in `user.slice`.
+
+### Arresto
+
+- Con `Ctrl+C`, `SIGTERM` o `systemctl stop` il daemon, alla fine del ciclo,
+  riscrive `max 100000`: nessun limite sopravvive al daemon.
+- Dopo un arresto anomalo (crash, `SIGKILL`) il limite resta in vigore finché
+  il daemon non riparte: il servizio ha `Restart=on-failure` e al riavvio il
+  ripristino iniziale lo cancella.
+- Per rimuovere il limite a mano:
+
+  ```bash
+  echo 'max 100000' | sudo tee /sys/fs/cgroup/user.slice/cpu.max
+  ```
+
+### Modalità di prova
+
+`--process-limit-dry-run` carica la whitelist, scansiona `/proc` e scrive nel
+log cosa farebbe, ma **non scrive nei cgroup**: nessun limite e nessuno
+spostamento. Serve per controllare la whitelist prima di attivare la
+limitazione. Non richiede root, ma senza root l'eseguibile dei processi di
+altri utenti non è leggibile (`exe=?`) e per loro valgono solo le regole `unit`.
 
 ```bash
-./build/fusionmodule-daemon --process-limit-dry-run -d 30
+./build/fusionmoduled --process-limit-dry-run -d 30
 grep -E 'Whitelist|Processo|Scansione processi' <log del daemon>
 ```
 
@@ -317,20 +512,59 @@ Ogni processo è classificato come:
 | protetto | corrisponde a una regola della whitelist |
 | limitabile | tutti gli altri |
 
-La scansione avviene al primo campione, ogni 10 campioni
-(`PROCESS_SCAN_EVERY_SAMPLES`) e a ogni cambio di stato CPU. Al primo campione e
-ai cambi di stato il log contiene una riga per processo, altrimenti solo il
-riepilogo. Un errore di scansione è registrato nel log e non ferma il daemon.
+Al primo campione e ai cambi di stato il log contiene una riga per processo,
+altrimenti solo il riepilogo. Un processo protetto in `user.slice` è indicato
+con `(in user.slice)`.
 
-Note:
+### Messaggi
 
-- I processi protetti sono segnalati "fuori da `telemetria-protected.slice`"
-  finché quella slice non viene creata (passo successivo).
-- Senza root il daemon non legge l'eseguibile dei processi di altri utenti
-  (`exe=?`): per questi valgono solo le regole `unit`. Con `sudo -E` vengono
-  lette entrambe, ma log e CSV risultano di proprietà di root.
+| Nel log | Su Telegram | Quando |
+| --- | --- | --- |
+| `Limitazione CPU attiva su ...` | - | avvio riuscito |
+| `Limitazione CPU disattivata: ...` | - | un controllo di avvio fallito |
+| `Limite CPU user.slice: 90% (cpu.max = ...)` | `LIMITE CPU APPLICATO` | cambio di percentuale |
+| `Limite CPU user.slice: 100% ...` | `LIMITE CPU RIMOSSO` | ritorno allo stato normale |
+| `Processo N spostato in telemetria-protected.slice.` | `PROCESSI PROTETTI SPOSTATI` | protetto trovato in `user.slice` |
+| `cpu.max di user.slice modificato dall'esterno: limite riscritto.` | - | valore cambiato da altri |
+| `Scansione processi: ...` | - | riepilogo di ogni scansione |
 
-I test (`make test`) usano una `/proc` finta in `/tmp` e non richiedono root.
+I messaggi Telegram passano dal file eventi `*.alarms.log`, come quelli della
+centralina.
+
+### Requisiti e limiti
+
+- **root** e **cgroup v2** (`stat -fc %T /sys/fs/cgroup` deve dire
+  `cgroup2fs`). Su cgroup v1 e su WSL senza cgroup v2 `cpu.max` non esiste e
+  la limitazione resta disattivata.
+- Il controller `cpu` deve essere attivo: `cat /sys/fs/cgroup/cgroup.subtree_control`
+  deve contenere `cpu`. systemd lo attiva perché `telemetria-protected.slice`
+  usa `CPUWeight`.
+- La slice protetta deve essere installata (`make install`,
+  `systemctl daemon-reload`).
+- Il limite vale per tutta `user.slice`: tutti gli utenti insieme condividono
+  la quota, non c'è una quota per utente.
+- Con l'isteresi lo stato scende solo quando la temperatura passa sotto la
+  soglia di rientro: durante una prova il limite può restare attivo a lungo.
+
+### Verifica sul sistema reale
+
+```bash
+# 1. daemon e dashboard nella slice protetta
+systemd-cgls -u telemetria-protected.slice
+# 2. limite corrente
+cat /sys/fs/cgroup/user.slice/cpu.max
+# 3. carico da utente normale (con soglie abbassate per la prova)
+stress-ng --cpu 0 -t 120 &
+top          # l'uso CPU dei processi utente si ferma alla quota
+# 4. messaggi
+grep -E 'Limit|spostato|Scansione processi' <log del daemon>
+# 5. arresto: deve tornare 'max 100000'
+sudo systemctl stop fusionmoduled
+cat /sys/fs/cgroup/user.slice/cpu.max
+```
+
+I test (`make test`) usano una `/proc` finta e un albero cgroup finto in
+`/tmp` e non richiedono root.
 
 ## Metriche, allarmi e file prodotti
 
@@ -352,6 +586,9 @@ rimane in `output/`; se si specifica un CSV con `-o`, il log eventi
 `*.alarms.log` viene creato accanto a quel CSV. Anche il log eventi deve essere
 un nuovo file.
 
+All'avvio il daemon stampa i percorsi assoluti di questi tre file, nelle righe
+`Eventi allarmi:`, `CSV:` e `Log:`; avviato come servizio, le stesse righe si
+leggono con `journalctl -u fusionmoduled`.
 
 Per impostazione predefinita il daemon sottrae 6 ore e 58 minuti dall'ora
 degli allarmi ECC800. Il valore è un'**ipotesi**, stimata confrontando gli
@@ -495,7 +732,7 @@ Per avviare automaticamente la dashboard con il daemon, imposta le variabili
 Telegram e usa:
 
 ```bash
-./build/fusionmodule-daemon -t
+./build/fusionmoduled -t
 ```
 
 Il daemon cerca `telegram-dashboard` nella stessa directory del proprio
@@ -592,10 +829,11 @@ daemon crea un nuovo CSV, riavviarla indicando il nuovo percorso.
 
 L'uso della dashboard invia le metriche, i timestamp e i testi degli allarmi
 ai server Telegram. Verificare che cio sia consentito per i dati monitorati.
-Non implementa allerte a soglia sulle metriche, controllo cgroups v2 o
-power-capping basato sugli allarmi.
-In `include/fusion_thresholds.h` sono definite quattro fasce per una futura
-limitazione CPU dei processi non critici, basate sulla temperatura
+Non implementa allerte a soglia sulle metriche o power-capping basato sugli
+allarmi. La limitazione CPU dei processi utente è descritta in
+"Limitazione CPU dei processi utente".
+In `include/fusion_thresholds.h` sono definite quattro fasce (stati CPU) usate
+per la limitazione CPU dei processi utente, basate sulla temperatura
 `hwTempHumTempSensor.4123`:
 
 | Fascia | Ingresso in salita | Rientro in discesa |
@@ -613,8 +851,11 @@ predefinita, circa 30 secondi con cadenza di un secondo), lo stato viene
 portato almeno a **medio**; una fascia già alta non viene abbassata. Quando il
 sensore torna disponibile il contatore si azzera e riprende la logica normale.
 Il log principale riporta lo stato iniziale, le successive variazioni e il
-motivo della forzatura, con il timestamp del campione. Gli allarmi non
-influiscono ancora sulla fascia e non viene applicata alcuna limitazione CPU.
+motivo della forzatura, con il timestamp del campione. Un allarme di
+temperatura attivo porta la fascia almeno a **media** (resta alta se lo era).
+Con `--process-limit` ogni fascia corrisponde a una quota di `user.slice`
+(vedi "Limitazione CPU dei processi utente"); senza l'opzione la fascia
+viene solo registrata nel log.
 
 ## Test del carico
 

@@ -1,5 +1,5 @@
 #define main fusionmodule_program_main
-#include "../src/fusionmodule_daemon.c"
+#include "../src/fusionmoduled.c"
 #undef main
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
@@ -710,11 +710,11 @@ static void test_command_options(void)
 	int saved_optind = optind;
 	int saved_opterr = opterr;
 	opterr = 0;
-	char *valid[] = {"fusionmodule-daemon", "-H", "localhost",
+	char *valid[] = {"fusionmoduled", "-H", "localhost",
 			 "-i", "2", "-d", "3", "-h", NULL};
 	optind = 0;
 	CHECK(fusionmodule_program_main(8, valid) == EXIT_SUCCESS);
-	char *invalid[] = {"fusionmodule-daemon", "-i", "2", "-d", "0", NULL};
+	char *invalid[] = {"fusionmoduled", "-i", "2", "-d", "0", NULL};
 	optind = 0;
 	CHECK(fusionmodule_program_main(5, invalid) == EXIT_FAILURE);
 	optind = saved_optind;
@@ -729,7 +729,7 @@ static void test_command_options(void)
 	size_t length = fread(text, 1, sizeof(text) - 1, output);
 	CHECK(!ferror(output));
 	text[length] = '\0';
-	CHECK(strstr(text, "Uso: fusionmodule-daemon") != NULL);
+	CHECK(strstr(text, "Uso: fusionmoduled") != NULL);
 	CHECK(strstr(text, "Durata non valida: 0") != NULL);
 	CHECK(fclose(output) == 0);
 }
@@ -753,6 +753,69 @@ static void test_advance_deadline(void)
 	now.tv_sec = 106;
 	CHECK(advance_deadline(&deadline, 2, &now, NULL) == 0);
 	CHECK(deadline.tv_sec == 106);
+}
+
+/* All'avvio i percorsi mostrati sono assoluti anche quando i file sono aperti
+ * con un percorso relativo alla cartella di lavoro. */
+static void test_print_output_paths(void)
+{
+	char dir[] = "/tmp/fusionmodule-cwd-XXXXXX";
+	CHECK(mkdtemp(dir) != NULL);
+	char *saved_cwd = getcwd(NULL, 0);
+	CHECK(saved_cwd != NULL);
+	CHECK(chdir(dir) == 0);
+
+	daemon_log_t log = {.filepath = "output/prova.log"};
+	program_options_t options = {.csv_path = NULL};
+	char csv_path[sizeof(log.filepath)];
+	const char *selected_csv = select_csv_path(&options, &log, csv_path,
+						   sizeof(csv_path));
+	CHECK(selected_csv != NULL);
+	char events_path[PATH_SIZE];
+	CHECK(build_events_path(selected_csv, events_path,
+				sizeof(events_path)) == 0);
+
+	FILE *output = tmpfile();
+	CHECK(output != NULL);
+	int stdout_fd = dup(STDOUT_FILENO);
+	CHECK(stdout_fd >= 0);
+	CHECK(fflush(stdout) == 0);
+	CHECK(dup2(fileno(output), STDOUT_FILENO) >= 0);
+	print_output_paths(selected_csv, &log, events_path);
+	/* Un percorso gia' assoluto viene mostrato senza modifiche. */
+	daemon_log_t absolute_log = {.filepath = "/tmp/assoluto.log"};
+	print_output_paths("/tmp/assoluto.csv", &absolute_log,
+			   "/tmp/assoluto.alarms.log");
+	CHECK(fflush(stdout) == 0);
+	CHECK(dup2(stdout_fd, STDOUT_FILENO) >= 0);
+	CHECK(close(stdout_fd) == 0);
+
+	CHECK(chdir(saved_cwd) == 0);
+	free(saved_cwd);
+	CHECK(rmdir(dir) == 0);
+
+	const char *labels[] = {"Eventi allarmi: ", "CSV: ", "Log: "};
+	const char *relative[] = {"output/prova.alarms.log", "output/prova.csv",
+				  "output/prova.log"};
+	const char *absolute[] = {"/tmp/assoluto.alarms.log",
+				  "/tmp/assoluto.csv", "/tmp/assoluto.log"};
+	char expected[PATH_SIZE];
+	char line[PATH_SIZE];
+	CHECK(fseek(output, 0, SEEK_SET) == 0);
+	for (size_t i = 0; i < 3; i++) {
+		CHECK(snprintf(expected, sizeof(expected), "%s%s/%s\n",
+			       labels[i], dir, relative[i]) > 0);
+		CHECK(fgets(line, sizeof(line), output) != NULL);
+		CHECK(strcmp(line, expected) == 0);
+	}
+	for (size_t i = 0; i < 3; i++) {
+		CHECK(snprintf(expected, sizeof(expected), "%s%s\n",
+			       labels[i], absolute[i]) > 0);
+		CHECK(fgets(line, sizeof(line), output) != NULL);
+		CHECK(strcmp(line, expected) == 0);
+	}
+	CHECK(fgets(line, sizeof(line), output) == NULL);
+	CHECK(fclose(output) == 0);
 }
 
 /* Riproduce i passi di main fino all'avvio SNMP, poi libera le risorse. */
@@ -1063,16 +1126,16 @@ static void test_non_negative_int(void)
 static void test_cli_options(void)
 {
 	program_options_t options = {0};
-	char *unknown[] = {"fusionmodule-daemon", "-c", "x"};
+	char *unknown[] = {"fusionmoduled", "-c", "x"};
 	CHECK(parse_test_args(&options, 3, unknown) == OPTIONS_INVALID);
 
-	char *bad_interval[] = {"fusionmodule-daemon", "-i", "0"};
+	char *bad_interval[] = {"fusionmoduled", "-i", "0"};
 	CHECK(parse_test_args(&options, 3, bad_interval) == OPTIONS_INVALID);
-	char *text_interval[] = {"fusionmodule-daemon", "-i", "abc"};
+	char *text_interval[] = {"fusionmoduled", "-i", "abc"};
 	CHECK(parse_test_args(&options, 3, text_interval) == OPTIONS_INVALID);
 
 	memset(&options, 0, sizeof(options));
-	char *good_timing[] = {"fusionmodule-daemon", "-i", "5", "-d", "60",
+	char *good_timing[] = {"fusionmoduled", "-i", "5", "-d", "60",
 			       "-T", "3", "-r", "0"};
 	CHECK(parse_test_args(&options, 9, good_timing) == OPTIONS_OK);
 	CHECK(options.interval == 5);
@@ -1081,43 +1144,43 @@ static void test_cli_options(void)
 	CHECK(options.snmp_retries == 0);
 
 	memset(&options, 0, sizeof(options));
-	char *bad_timeout[] = {"fusionmodule-daemon", "-T", "0"};
+	char *bad_timeout[] = {"fusionmoduled", "-T", "0"};
 	CHECK(parse_test_args(&options, 3, bad_timeout) == OPTIONS_INVALID);
-	char *bad_retries[] = {"fusionmodule-daemon", "-r", "-1"};
+	char *bad_retries[] = {"fusionmoduled", "-r", "-1"};
 	CHECK(parse_test_args(&options, 3, bad_retries) == OPTIONS_INVALID);
 
 	memset(&options, 0, sizeof(options));
-	char *telegram[] = {"fusionmodule-daemon", "-t", "--check"};
+	char *telegram[] = {"fusionmoduled", "-t", "--check"};
 	CHECK(parse_test_args(&options, 3, telegram) == OPTIONS_OK);
 	CHECK(options.enable_telegram_monitor == 1);
 	CHECK(options.check_only == 1);
 
 	memset(&options, 0, sizeof(options));
-	char *positional[] = {"fusionmodule-daemon", "-u", "utente", "192.0.2.10"};
+	char *positional[] = {"fusionmoduled", "-u", "utente", "192.0.2.10"};
 	CHECK(parse_test_args(&options, 4, positional) == OPTIONS_OK);
 	CHECK(strcmp(options.ecc_host, "192.0.2.10") == 0);
 	CHECK(strcmp(options.snmp_user, "utente") == 0);
 
 	memset(&options, 0, sizeof(options));
-	char *two_positional[] = {"fusionmodule-daemon", "a", "b"};
+	char *two_positional[] = {"fusionmoduled", "a", "b"};
 	CHECK(parse_test_args(&options, 3, two_positional) == OPTIONS_INVALID);
-	char *host_and_positional[] = {"fusionmodule-daemon", "-H", "a", "b"};
+	char *host_and_positional[] = {"fusionmoduled", "-H", "a", "b"};
 	CHECK(parse_test_args(&options, 4, host_and_positional) == OPTIONS_INVALID);
 
 	memset(&options, 0, sizeof(options));
 	options.ecc_host = "da-variabile";
-	char *flag_over_env[] = {"fusionmodule-daemon", "-H", "da-flag"};
+	char *flag_over_env[] = {"fusionmoduled", "-H", "da-flag"};
 	CHECK(parse_test_args(&options, 3, flag_over_env) == OPTIONS_OK);
 	CHECK(strcmp(options.ecc_host, "da-flag") == 0);
 
 	memset(&options, 0, sizeof(options));
-	char *help[] = {"fusionmodule-daemon", "-h"};
+	char *help[] = {"fusionmoduled", "-h"};
 	CHECK(parse_test_args(&options, 2, help) == OPTIONS_HELP_SHOWN);
-	char *version[] = {"fusionmodule-daemon", "-V"};
+	char *version[] = {"fusionmoduled", "-V"};
 	CHECK(parse_test_args(&options, 2, version) == OPTIONS_VERSION_SHOWN);
 
 	memset(&options, 0, sizeof(options));
-	char *flags[] = {"fusionmodule-daemon", "-u", "u", "-l", "authPriv",
+	char *flags[] = {"fusionmoduled", "-u", "u", "-l", "authPriv",
 			 "-a", "SHA", "-A", "passauth", "-x", "AES", "-X", "passpriv",
 			 "-E", "0102", "-m", "ALL", "-M", "/tmp"};
 	CHECK(parse_test_args(&options, 19, flags) == OPTIONS_OK);
@@ -1193,6 +1256,7 @@ int main(void)
 	test_report_error();
 	test_command_options();
 	test_advance_deadline();
+	test_print_output_paths();
 	test_monitor_setup_errors();
 	test_coordinated_shutdown();
 	test_telegram_shutdown_failure();

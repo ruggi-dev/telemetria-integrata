@@ -49,6 +49,8 @@ void print_usage(const char *program)
 	       "      --check              verifica connessione SNMP e sensori, poi esce senza creare file\n"
 	       "      --whitelist file     whitelist dei processi protetti (predefinita /etc/telemetria/whitelist.conf)\n"
 	       "      --process-limit-dry-run  classifica i processi e scrive nel log, senza limitare nulla\n"
+	       "      --process-limit      limita la CPU di user.slice in base alla temperatura (richiede root)\n"
+	       "      --cgroup-root dir    radice dei cgroup v2 (predefinita /sys/fs/cgroup)\n"
 	       "  -V, --version            mostra la versione ed esce\n"
 	       "  -h, --help               mostra questo aiuto\n"
 	       "\n"
@@ -133,6 +135,8 @@ options_result_t parse_options(int argc,
 		{"check", no_argument, NULL, OPTION_CHECK},
 		{"whitelist", required_argument, NULL, OPTION_WHITELIST},
 		{"process-limit-dry-run", no_argument, NULL, OPTION_PROCESS_LIMIT_DRY_RUN},
+		{"process-limit", no_argument, NULL, OPTION_PROCESS_LIMIT},
+		{"cgroup-root", required_argument, NULL, OPTION_CGROUP_ROOT},
 		{"version", no_argument, NULL, 'V'},
 		{"help", no_argument, NULL, 'h'},
 		{NULL, 0, NULL, 0}
@@ -221,8 +225,14 @@ options_result_t parse_options(int argc,
 		case OPTION_PROCESS_LIMIT_DRY_RUN:
 			options->process_limit_dry_run = 1;
 			break;
+		case OPTION_PROCESS_LIMIT:
+			options->process_limit = 1;
+			break;
+		case OPTION_CGROUP_ROOT:
+			options->cgroup_root = optarg;
+			break;
 		case 'V':
-			printf("fusionmodule-daemon %s\n", FUSIONMODULE_MONITOR_VERSION);
+			printf("fusionmoduled %s\n", FUSIONMODULE_MONITOR_VERSION);
 			return OPTIONS_VERSION_SHOWN;
 		case 'h':
 			print_usage(argv[0]);
@@ -231,6 +241,12 @@ options_result_t parse_options(int argc,
 			print_usage(argv[0]);
 			return OPTIONS_INVALID;
 		}
+	}
+
+	if (options->process_limit && options->process_limit_dry_run)
+	{
+		fprintf(stderr, "--process-limit e --process-limit-dry-run non si possono usare insieme.\n");
+		return OPTIONS_INVALID;
 	}
 
 	if (optind < argc)

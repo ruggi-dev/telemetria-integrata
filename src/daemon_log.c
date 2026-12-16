@@ -50,7 +50,7 @@ int daemon_log_open(daemon_log_t *log)
 
 	/* Le X finali sono sostituite da mkstemps con un suffisso univoco. */
 	int name_status = format_local_now(log->filepath, sizeof(log->filepath),
-					   "output/fusionmodule-daemon_%Y-%m-%d_%H-%M-%S_XXXXXX.log");
+					   "output/fusionmoduled_%Y-%m-%d_%H-%M-%S_XXXXXX.log");
 	if (name_status != 0) {
 		return -1;
 	}

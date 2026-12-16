@@ -10,7 +10,7 @@
 #include "snmp_oid.h"
 #include "snmp_metrics.h"
 
-#define SNMP_APP_NAME "fusionmodule-daemon"
+#define SNMP_APP_NAME "fusionmoduled"
 
 /* Colonne di hwActiveAlarmTable: ogni cella si indirizza con "colonna.indice". */
 #define ALARM_TEXT_OID ".1.3.6.1.4.1.2011.6.178.1.1.1.2.4.1.2"

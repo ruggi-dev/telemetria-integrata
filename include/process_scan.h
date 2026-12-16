@@ -56,7 +56,8 @@ typedef struct {
 	size_t limitable_count; // Numero di processi limitabili
 	size_t excluded_count; // Numero di processi esclusi
 	size_t vanished_count; // Numero di processi scomparsi durante la scansione
-	size_t misplaced_count; // Numero di processi protetti fuori da PROCESS_PROTECTED_SLICE
+	size_t misplaced_count; // Processi protetti trovati in user.slice (quindi limitati)
+	size_t moved_count;     // Di questi, spostati in telemetria-protected.slice
 } process_scan_summary_t;
 
 /* @return 1 regola valida, 0 riga vuota o commento, -1 riga non valida. */
@@ -73,7 +74,9 @@ process_class_t process_classify(const process_whitelist_t *whitelist,
 				 const process_info_t *parent_process_info_ptr);
 /* Scansiona proc_root e scrive il riepilogo nel log; detailed: una riga per processo. */
 //detailed indica se loggare una riga per ogni processo scansionato
+/* cgroup_root: NULL = prova (solo log); altrimenti i protetti in user.slice vengono spostati. */
 int process_scan(const char *proc_root, const process_whitelist_t *whitelist,
-		 process_scan_summary_t *summary, daemon_log_t *log, int detailed);
+		 process_scan_summary_t *summary, daemon_log_t *log, int detailed,
+		 const char *cgroup_root);
 
 #endif /* PROCESS_SCAN_H */

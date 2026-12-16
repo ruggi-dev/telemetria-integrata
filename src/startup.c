@@ -188,12 +188,37 @@ int open_events_file(daemon_resources_t *resources, const char *events_path)
 	return EXIT_SUCCESS;
 }
 
+/**
+ * Stampa un percorso di output. Un percorso relativo viene preceduto dalla
+ * cartella di lavoro, cosi' il valore mostrato indica il file anche a chi lo
+ * legge da un altro terminale o dal journal.
+ * @param cwd Cartella di lavoro del programma, oppure NULL per stampare i
+ * percorsi relativi invariati.
+ * @param path Percorso da stampare.
+ */
+static void print_output_path(const char *cwd, const char *path)
+{
+	if (cwd != NULL && path[0] != '/') {
+		printf("%s/%s", cwd, path);
+	} else {
+		printf("%s", path);
+	}
+}
+
 /** Mostra all'utente dove vengono scritti CSV, log ed eventi allarmi. */
 void print_output_paths(const char *csv_path, const daemon_log_t *log,
 			       const char *events_path)
 {
-	printf("Eventi allarmi: %s\n", events_path);
-	printf("CSV: %s\nLog: %s\n", csv_path, log->filepath);
+	char cwd[PATH_SIZE];
+	const char *working_dir = getcwd(cwd, sizeof(cwd));
+
+	printf("Eventi allarmi: ");
+	print_output_path(working_dir, events_path);
+	printf("\nCSV: ");
+	print_output_path(working_dir, csv_path);
+	printf("\nLog: ");
+	print_output_path(working_dir, log->filepath);
+	printf("\n");
 	fflush(stdout);
 }
 

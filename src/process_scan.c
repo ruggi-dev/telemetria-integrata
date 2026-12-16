@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "process_scan.h"
+#include "cgroup_limit.h"
 
 // Flag che indica un thread del kernel in /proc/<pid>/stat
 #define PROCESS_PF_KTHREAD 0x00200000u 
@@ -314,6 +315,14 @@ int process_read_info(const char *proc_root, pid_t pid, process_info_t *info)
 static int rule_matches(const whitelist_rule_t *rule, const process_info_t *info,
 			const process_info_t *parent_process_info_ptr)
 {
+	/*
+	 * In user.slice l'unit e quella di una sessione o del gestore utente, che
+	 * puo' portare lo stesso nome di un servizio di sistema (es. dbus.service):
+	 * una regola "unit" protegge solo i servizi di sistema.
+	 */
+	if (rule->kind == WHITELIST_UNIT && cgroup_in_limited_slice(info->cgroup))
+		return 0;
+
 	// Determina quale valore del processo confrontare con la regola: unità o eseguibile
 	const char *own = rule->kind == WHITELIST_UNIT ? info->unit : info->exe;
 	// se il valore del processo è vuoto o non corrisponde alla regola, non c'è corrispondenza
@@ -363,7 +372,8 @@ static int is_pid_name(const char *name)
 }
 
 int process_scan(const char *proc_root, const process_whitelist_t *whitelist,
-		 process_scan_summary_t *summary, daemon_log_t *log, int detailed)
+		 process_scan_summary_t *summary, daemon_log_t *log, int detailed,
+		 const char *cgroup_root)
 {
 	// Inizializza il sommario della scansione a zero
 	memset(summary, 0, sizeof(*summary));
@@ -429,24 +439,28 @@ int process_scan(const char *proc_root, const process_whitelist_t *whitelist,
 				break;
 		}
 
-		// controlla che i processi protetti siano nel slice corretto
-		int misplaced = class == PROCESS_PROTECTED &&
-				strstr(info.cgroup, PROCESS_PROTECTED_SLICE) == NULL;
-		if (misplaced)
+		// un processo protetto non deve stare in user.slice, che viene limitata
+		int misplaced = class == PROCESS_PROTECTED && cgroup_in_limited_slice(info.cgroup);
+		if (misplaced) {
 			summary->misplaced_count++;
+			// solo con la limitazione attiva; i limitabili e gli esclusi non si toccano mai
+			if (cgroup_root != NULL && cgroup_protect_pid(cgroup_root, info.pid, log) == 0)
+				summary->moved_count++;
+		}
 		if (detailed && class != PROCESS_EXCLUDED) 
 		{
 			scan_log(log, "Processo %d %s%s: exe=%s unit=%s", (int)info.pid, label,
-				 misplaced ? " (fuori da " PROCESS_PROTECTED_SLICE ")" : "",
+				 misplaced ? " (in " CGROUP_LIMITED_SLICE ")" : "",
 				 info.exe[0] != '\0' ? info.exe : "?",
 				 info.unit[0] != '\0' ? info.unit : "?");
 		}
 	}
 	closedir(dir);
 
-	scan_log(log, "Scansione processi (prova, nessun limite applicato): %zu protetti "
-		 "(%zu fuori slice), %zu limitabili, %zu esclusi, %zu scomparsi.",
-		 summary->protected_count, summary->misplaced_count,
+	scan_log(log, "Scansione processi%s: %zu protetti (%zu in " CGROUP_LIMITED_SLICE
+		 ", %zu spostati), %zu limitabili, %zu esclusi, %zu scomparsi.",
+		 cgroup_root == NULL ? " (prova, nessun processo spostato)" : "",
+		 summary->protected_count, summary->misplaced_count, summary->moved_count,
 		 summary->limitable_count, summary->excluded_count, summary->vanished_count);
 	return 0;
 }

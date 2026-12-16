@@ -9,6 +9,15 @@ static void write_test_file(const char *path, const char *text)
 	CHECK(fclose(file) == 0);
 }
 
+/* Cancella la cartella di prova creata con mkdtemp e il suo contenuto. */
+static void remove_test_dir(const char *path)
+{
+	char command[PATH_MAX + 16];
+	snprintf(command, sizeof(command), "rm -rf '%s'", path);
+	CHECK(system(command) == 0);
+	CHECK(access(path, F_OK) != 0);
+}
+
 /* Crea /proc/<pid> finto con stat, exe (link simbolico) e cgroup. */
 static void make_fake_process(const char *root, int pid, int ppid, unsigned int flags,
 			      const char *comm, const char *exe, const char *cgroup)
@@ -83,6 +92,8 @@ static void test_whitelist_load(void)
 
 	snprintf(path, sizeof(path), "%s/manca.conf", dir);
 	CHECK(whitelist_load(path, &whitelist, NULL) == -1);
+
+	remove_test_dir(dir);
 }
 
 static void test_process_scan_fake_proc(void)
@@ -95,11 +106,15 @@ static void test_process_scan_fake_proc(void)
 	make_fake_process(root, 50, 2, 0x04208060, "kworker/0:1", NULL, "/");
 	make_fake_process(root, 100, 1, 0, "dbus-daemon", "/usr/bin/dbus-daemon",
 			  "/system.slice/dbus.service");
+	/* Stesso nome di unit del servizio di sistema, ma nel gestore della sessione utente. */
+	make_fake_process(root, 101, 1, 0, "goa-daemon", "/usr/libexec/goa-daemon",
+			  "/user.slice/user-1000.slice/user@1000.service/session.slice/dbus.service");
+
 	/* Nome falsificato: deve restare limitabile. */
-	make_fake_process(root, 200, 1, 0, "fusionmodule-daemon", "/home/utente/finto",
+	make_fake_process(root, 200, 1, 0, "fusionmoduled", "/home/utente/finto",
 			  "/user.slice/user-1000.slice/session-c2.scope");
 	make_fake_process(root, 300, 1, 0, "telegram-dashbo", "/usr/local/bin/telegram-dashboard",
-			  "/telemetria-protected.slice/fusionmodule-daemon.service");
+			  "/telemetria.slice/telemetria-protected.slice/fusionmoduled.service");
 	make_fake_process(root, 400, 1, 0, "xrdp-sesman", "/usr/sbin/xrdp-sesman",
 			  "/system.slice/xrdp-sesman.service");
 	/* Figlio della stessa unit con "inherit no"; nome con spazi e parentesi. */
@@ -113,7 +128,7 @@ static void test_process_scan_fake_proc(void)
 	CHECK(mkdir(path, 0700) == 0);
 
 	const char *lines[] = {
-		"unit dbus.service", "unit fusionmodule-daemon.service",
+		"unit dbus.service", "unit fusionmoduled.service",
 		"exe /usr/local/bin/telegram-dashboard", "unit xrdp-sesman.service inherit no"
 	};
 	whitelist_rule_t rules[4];
@@ -125,6 +140,13 @@ static void test_process_scan_fake_proc(void)
 	CHECK(process_read_info(root, 200, &info) == 0);
 	CHECK(strcmp(info.unit, "session-c2.scope") == 0);
 	CHECK(process_classify(&whitelist, &info, NULL) == PROCESS_LIMITABLE);
+	/* La regola "unit dbus.service" vale per il servizio di sistema, non per
+	 * l'unit omonima del gestore utente. */
+	CHECK(process_read_info(root, 101, &info) == 0);
+	CHECK(strcmp(info.unit, "dbus.service") == 0);
+	CHECK(process_classify(&whitelist, &info, NULL) == PROCESS_LIMITABLE);
+	CHECK(process_read_info(root, 100, &info) == 0);
+	CHECK(process_classify(&whitelist, &info, NULL) == PROCESS_PROTECTED);
 	CHECK(process_read_info(root, 50, &info) == 0 && info.is_kthread);
 	CHECK(process_classify(&whitelist, &info, NULL) == PROCESS_EXCLUDED);
 	CHECK(process_read_info(root, 401, &info) == 0 && info.ppid == 400);
@@ -135,21 +157,24 @@ static void test_process_scan_fake_proc(void)
 	CHECK(process_read_info(root, 12345, &info) == -1);
 
 	process_scan_summary_t summary;
-	CHECK(process_scan(root, &whitelist, &summary, NULL, 1) == 0);
+	CHECK(process_scan(root, &whitelist, &summary, NULL, 1, NULL) == 0);
 	CHECK(summary.excluded_count == 3);   /* 1, 2, 50 */
 	CHECK(summary.protected_count == 3);  /* 100, 300, 400 */
-	CHECK(summary.limitable_count == 2);  /* 200, 401 */
+	CHECK(summary.limitable_count == 3);  /* 200, 401, 101 */
 	CHECK(summary.vanished_count == 1);   /* 999 */
-	CHECK(summary.misplaced_count == 2);  /* 100, 400 */
+	CHECK(summary.misplaced_count == 0);  /* nessun protetto in user.slice */
+	CHECK(summary.moved_count == 0);
 
 	snprintf(path, sizeof(path), "%s/non-esiste", root);
-	CHECK(process_scan(path, &whitelist, &summary, NULL, 0) == -1);
+	CHECK(process_scan(path, &whitelist, &summary, NULL, 0, NULL) == -1);
+
+	remove_test_dir(root);
 }
 
 static void test_process_limit_options(void)
 {
 	program_options_t options = {.whitelist_path = PROCESS_WHITELIST_DEFAULT_PATH};
-	char *args[] = {"fusionmodule-daemon", "--whitelist=/tmp/w.conf",
+	char *args[] = {"fusionmoduled", "--whitelist=/tmp/w.conf",
 			"--process-limit-dry-run", NULL};
 	CHECK(parse_options(3, args, &options) == OPTIONS_OK);
 	CHECK(strcmp(options.whitelist_path, "/tmp/w.conf") == 0);

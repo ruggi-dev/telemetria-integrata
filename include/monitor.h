@@ -9,6 +9,7 @@
 #include "fusion_thresholds.h"
 #include "snmp_reader.h"
 #include "process_scan.h"
+#include "cgroup_limit.h"
 
 /* Tutto lo stato necessario al ciclo di campionamento. */
 typedef struct {
@@ -57,6 +58,11 @@ typedef struct {
 	const char *proc_root;
 	unsigned int samples_since_process_scan;
 	int process_scan_done;
+
+	/* Radice dei cgroup se la limitazione CPU e attiva, NULL altrimenti (anche in dry-run). */
+	const char *cgroup_root;
+	/* Ultima percentuale scritta con successo in user.slice/cpu.max; -1 se nessuna. */
+	int applied_limit_pct;
 } monitor_t;
 
 /* Numero di campioni SNMP falliti di fila oltre il quale si registra l'avviso. */
