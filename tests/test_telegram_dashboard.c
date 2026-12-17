@@ -575,13 +575,15 @@ static int serve_test_request_either(int listener, int editing, const char *expe
 	CHECK(expected != 0 && used >= expected);
 	if (getenv("DASHBOARD_TEST_DEBUG") != NULL)
 		fprintf(stderr, "DEBUG richiesta: %.160s\n", request);
-	CHECK(strstr(request, !editing ? "POST /botTEST/sendMessage " :
-	     "POST /botTEST/editMessageText ") != NULL);
 	CHECK(strstr(request, "name=\"chat_id\"") != NULL);
 	CHECK(strstr(request, "name=\"text\"") != NULL);
 	int matches_expected = strstr(request, expected_text) != NULL;
 	int matches_alternative = alternative_text != NULL &&
 		strstr(request, alternative_text) != NULL;
+	/* -1: l'attesa comprende un edit e un nuovo messaggio; l'ordine può variare. */
+	int expected_editing = editing == -1 ? matches_expected : editing;
+	CHECK(strstr(request, expected_editing ? "POST /botTEST/editMessageText " :
+	     "POST /botTEST/sendMessage ") != NULL);
 	if (!matches_expected && !matches_alternative)
 	{
 		fprintf(stderr, "Test HTTP: testo atteso non trovato: %s\n", expected_text);
@@ -595,7 +597,7 @@ static int serve_test_request_either(int listener, int editing, const char *expe
 		CHECK(strstr(request, "/dashboard") != NULL);
 		CHECK(strstr(request, "/aiuto") != NULL);
 	}
-	CHECK((strstr(request, "name=\"message_id\"") != NULL) == editing);
+	CHECK((strstr(request, "name=\"message_id\"") != NULL) == expected_editing);
 	CHECK(monotonic_seconds(&last_test_request_time) == 0);
 	const char *body = "{\"ok\":true,\"result\":{\"message_id\":42}}";
 	char response[512];
@@ -1054,13 +1056,19 @@ static void test_dashboard_lifecycle(void)
 	interrupt_get_updates(listener);
 	write_sample(writer, "second", 1);
 	CHECK(fflush(writer) == 0);
-	serve_test_request(listener, 1, "Campione: second");
-	CHECK(last_test_request_time - first_dashboard_request >= 5.0);
 	char recovery[256];
 	CHECK(snprintf(recovery, sizeof(recovery),
 		       "Comunicazione Telegram interrotta: %s. Comunicazione ripristinata.",
 		       curl_easy_strerror(CURLE_GOT_NOTHING)) > 0);
-	serve_test_request(listener, 0, recovery);
+	int dashboard_first = serve_test_request_either(listener, -1,
+		"Campione: second", recovery) == 0;
+	if (dashboard_first) {
+		CHECK(last_test_request_time - first_dashboard_request >= 5.0);
+		serve_test_request(listener, 0, recovery);
+	} else {
+		serve_test_request(listener, 1, "Campione: second");
+		CHECK(last_test_request_time - first_dashboard_request >= 5.0);
+	}
 	CHECK(fputs("second | NUOVO | Critical | #46136 | Test alarm | posizione 0\n",
 		    events_writer) != EOF);
 	CHECK(fflush(events_writer) == 0);
