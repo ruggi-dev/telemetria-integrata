@@ -1249,6 +1249,15 @@ static void test_cpu_limit_command(void)
 	CHECK(strstr(reply, "38.95 °C") != NULL);
 	CHECK(strstr(command_help, "/limitazione") != NULL);
 
+	/* Il sensore mostrato segue quello configurato per la limitazione CPU. */
+	const char *saved_sensor = cpu_limit_sensor_oid;
+	cpu_limit_sensor_oid = "HUAWEI-ECC-MIB::hwTempHumTempSensor.4124";
+	int other_sensor = cpu_state_sensor_index();
+	CHECK(other_sensor >= 0 && other_sensor != sensor);
+	cpu_limit_sensor_oid = "HUAWEI-ECC-MIB::inesistente.0";
+	CHECK(cpu_state_sensor_index() == -1);
+	cpu_limit_sensor_oid = saved_sensor;
+
 	/* Senza cgroup v2 il livello non e disponibile e il comando risponde lo stesso. */
 	cpu_limit_max_path = "/nonexistent/cpu.max";
 	cpu_limit_stat_path = "/nonexistent/cpu.stat";

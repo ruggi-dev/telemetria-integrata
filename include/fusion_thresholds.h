@@ -36,8 +36,11 @@ typedef struct {
 
 /**/
 
+/* Sensore predefinito per lo stato CPU e la limitazione; modificabile con --cpu-sensor. */
+#define CPU_LIMIT_TEMPERATURE_SENSOR_OID "HUAWEI-ECC-MIB::hwTempHumTempSensor.4123"
+
 #define CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER { \
-	"HUAWEI-ECC-MIB::hwTempHumTempSensor.4123", \
+	CPU_LIMIT_TEMPERATURE_SENSOR_OID, \
 	{37.9, 37.0}, \
 	{38.9, 38.0}, \
 	{39.9, 39.0} \

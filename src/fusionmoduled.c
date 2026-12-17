@@ -58,6 +58,7 @@ int main(int argc, char **argv)
 		.process_limit_dry_run = 0,
 		.process_limit = 0,
 		.cgroup_root = CGROUP_ROOT_DEFAULT,
+		.cpu_limit_sensor = CPU_LIMIT_TEMPERATURE_SENSOR_OID,
 	};
 
 	options_result_t parse_options_res = parse_options(argc, argv, &options);
@@ -173,7 +174,8 @@ int main(int argc, char **argv)
 
 	if (options.enable_telegram_monitor)
 	{
-		int telegram_status = launch_telegram_monitor(&resources, csv_path, &log);
+		int telegram_status = launch_telegram_monitor(&resources, csv_path,
+							      options.cpu_limit_sensor, &log);
 		if (telegram_status != EXIT_SUCCESS)
 		{
 			return finish_program(&resources, EXIT_FAILURE);
@@ -187,6 +189,7 @@ int main(int argc, char **argv)
 		.interval = options.interval,
 		.duration = options.duration,
 		.cpu_state = CPU_LIMIT_UNKNOWN,
+		.cpu_sensor_oid = options.cpu_limit_sensor,
 	};
 	monitor.whitelist = whitelist_loaded ? &whitelist : NULL;
 	monitor.cgroup_root = limit_root;

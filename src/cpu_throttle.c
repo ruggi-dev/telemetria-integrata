@@ -53,6 +53,20 @@ int metrics_get_sensor_value(const fusion_module_metrics_t *metrics,
     return -1;
 }
 
+/** Vero se sensor_oid e uno dei sensori configurati in FUSION_SENSORS. */
+int cpu_limit_sensor_valid(const char *sensor_oid)
+{
+	if (sensor_oid == NULL || sensor_oid[0] == '\0')
+	{
+		return 0;
+	}
+#define SENSOR_IS(name, unit, divisor, type) \
+	if (strcmp(name, sensor_oid) == 0) return 1;
+	FUSION_SENSORS(SENSOR_IS)
+#undef SENSOR_IS
+	return 0;
+}
+
 /** Vero se needle compare in haystack senza distinguere maiuscole e minuscole. */
 int contains_ignore_case(const char *haystack, const char *needle)
 {
@@ -140,6 +154,8 @@ int choose_cpu_state (monitor_t *monitor,
 							const char *timestamp)
 {
 	const cpu_limit_thresholds_t thresholds = CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER;
+	const char *sensor_oid = monitor->cpu_sensor_oid != NULL ?
+		monitor->cpu_sensor_oid : thresholds.sensor_oid;
 	int valid_state = monitor->cpu_state >= CPU_LIMIT_UNKNOWN && monitor->cpu_state <= CPU_LIMIT_HIGH;
 	if (!valid_state)
 	{
@@ -148,7 +164,7 @@ int choose_cpu_state (monitor_t *monitor,
 	}
 
 	double sensor_value;
-	int sensor_status = metrics_get_sensor_value(metrics, thresholds.sensor_oid, &sensor_value);
+	int sensor_status = metrics_get_sensor_value(metrics, sensor_oid, &sensor_value);
 		if (sensor_status == 0)
 		{
 			monitor->sensor_missing_samples = 0;
@@ -162,7 +178,7 @@ int choose_cpu_state (monitor_t *monitor,
 		int log_status = daemon_log_write(monitor->log,
 						  "Sensore %s non disponibile al campione %s; "
 						  "stato CPU invariato.",
-						  thresholds.sensor_oid, timestamp);
+						  sensor_oid, timestamp);
 		if (log_status != 0)
 		{
 			fprintf(stderr, "Errore scrittura log sensore temperatura.\n");

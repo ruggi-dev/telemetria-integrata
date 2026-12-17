@@ -5,6 +5,8 @@
 #include "snmp_metrics.h"
 
 int metrics_get_sensor_value(const fusion_module_metrics_t *metrics, const char *sensor_oid, double *value);
+/* Vero se sensor_oid e uno dei sensori configurati in FUSION_SENSORS. */
+int cpu_limit_sensor_valid(const char *sensor_oid);
 int contains_ignore_case(const char *haystack, const char *needle);
 int temperature_alarm_is_active(monitor_t *monitor);
 int enforce_missing_sensor_policy(monitor_t *monitor);

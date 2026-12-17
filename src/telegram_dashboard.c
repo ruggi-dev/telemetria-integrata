@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "fusion_sensors.h"
+#include "fusion_thresholds.h"
 #include "cgroup_limit.h"
 #include "telegram_control.h"
 
@@ -227,6 +228,8 @@ typedef struct {
 static volatile sig_atomic_t stopping;
 // Socket per il controllo dell'arresto.
 static int shutdown_control_fd = -1;
+/* Sensore che determina lo stato CPU; predefinito quello delle soglie termiche. */
+static const char *cpu_limit_sensor_oid = CPU_LIMIT_TEMPERATURE_SENSOR_OID;
 // Legge il tempo monotono corrente.
 static int monotonic_seconds(double *seconds);
 
@@ -1794,10 +1797,9 @@ static const char *cpu_limit_level_name(int percent)
 /** Indice, nel catalogo dei sensori, di quello che determina lo stato CPU; -1 se manca. */
 static int cpu_state_sensor_index(void)
 {
-	const cpu_limit_thresholds_t thresholds = CPU_LIMIT_TEMPERATURE_THRESHOLDS_INITIALIZER;
 	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++)
 	{
-		if (strcmp(sensor_oids[i], thresholds.sensor_oid) == 0)
+		if (strcmp(sensor_oids[i], cpu_limit_sensor_oid) == 0)
 			return (int)i;
 	}
 	return -1;
@@ -3214,28 +3216,45 @@ static int make_alarm_events_path(const char *csv_path, char *path, size_t size)
  */
 int main(int argc, char **argv)
 {
-	// controllo argomenti
-	int valid_arguments = argc == 2 ||
-	    (argc == 4 && strcmp(argv[2], TELEGRAM_CONTROL_OPTION) == 0);
+	// controllo argomenti: percorso CSV e coppie opzione/valore
+	int valid_arguments = argc >= 2 && (argc - 2) % 2 == 0;
+	int control_fd = -1;
+	const char *cpu_sensor = CPU_LIMIT_TEMPERATURE_SENSOR_OID;
+	for (int i = 2; valid_arguments && i < argc; i += 2)
+	{
+		if (strcmp(argv[i], TELEGRAM_CONTROL_OPTION) == 0)
+		{
+			char *end;
+			errno = 0;
+			long value = strtol(argv[i + 1], &end, 10);
+			if (errno != 0 || end == argv[i + 1] || *end != '\0' ||
+			    value < 0 || value > INT_MAX)
+			{
+				fprintf(stderr, "Descrittore di controllo daemon non valido.\n");
+				return EXIT_FAILURE;
+			}
+			control_fd = (int)value;
+		}
+		else if (strcmp(argv[i], TELEGRAM_CPU_SENSOR_OPTION) == 0)
+		{
+			cpu_sensor = argv[i + 1];
+		}
+		else
+		{
+			valid_arguments = 0;
+		}
+	}
 	if (!valid_arguments)
 	{
-		fprintf(stderr, "Uso: %s percorso_del_csv\n", argv[0]);
+		fprintf(stderr, "Uso: %s percorso_del_csv [%s descrittore] [%s oid]\n",
+			argv[0], TELEGRAM_CONTROL_OPTION, TELEGRAM_CPU_SENSOR_OPTION);
 		return EXIT_FAILURE;
 	}
-
-	int control_fd = -1;
-	
-	if (argc == 4)
+	cpu_limit_sensor_oid = cpu_sensor;
+	if (cpu_state_sensor_index() < 0)
 	{
-		char *end;
-		errno = 0;
-		long value = strtol(argv[3], &end, 10); // il terzo argomento è il descrittore di controllo del daemon
-		if (errno != 0 || end == argv[3] || *end != '\0' || value < 0 || value > INT_MAX)
-		{
-			fprintf(stderr, "Descrittore di controllo daemon non valido.\n");
-			return EXIT_FAILURE;
-		}
-		control_fd = (int)value;
+		fprintf(stderr, "Sensore per la limitazione CPU non valido: %s\n", cpu_sensor);
+		return EXIT_FAILURE;
 	}
 	//Leggi variabili di ambiente
 	const char *token = getenv("TELEGRAM_BOT_TOKEN");

@@ -50,6 +50,8 @@ void print_usage(const char *program)
 	       "      --whitelist file     whitelist dei processi protetti (predefinita /etc/telemetria/whitelist.conf)\n"
 	       "      --process-limit-dry-run  classifica i processi e scrive nel log, senza limitare nulla\n"
 	       "      --process-limit      limita la CPU di user.slice in base alla temperatura (richiede root)\n"
+	       "      --cpu-sensor oid     sensore usato per la limitazione CPU (predefinito "
+	       CPU_LIMIT_TEMPERATURE_SENSOR_OID ")\n"
 	       "      --cgroup-root dir    radice dei cgroup v2 (predefinita /sys/fs/cgroup)\n"
 	       "  -V, --version            mostra la versione ed esce\n"
 	       "  -h, --help               mostra questo aiuto\n"
@@ -133,6 +135,7 @@ snmp_config_t snmp_config_from_options(const program_options_t *options)
 //   --whitelist                 Specifica il file della whitelist.
 //   --process-limit-dry-run     Simula l'applicazione del limite dei processi.
 //   --process-limit             Applica il limite dei processi.
+//   --cpu-sensor                Sensore usato per la limitazione CPU.
 //   --cgroup-root               Specifica la directory radice dei cgroup.
 //   --version, -V               Mostra la versione del programma.
 //   --help, -h                  Mostra le istruzioni d'uso.
@@ -151,6 +154,7 @@ options_result_t parse_options(int argc, char **argv, program_options_t *options
 		{"process-limit-dry-run", no_argument, NULL, OPTION_PROCESS_LIMIT_DRY_RUN},
 		{"process-limit", no_argument, NULL, OPTION_PROCESS_LIMIT},
 		{"cgroup-root", required_argument, NULL, OPTION_CGROUP_ROOT},
+		{"cpu-sensor", required_argument, NULL, OPTION_CPU_SENSOR},
 		{"version", no_argument, NULL, 'V'},
 		{"help", no_argument, NULL, 'h'},
 		{NULL, 0, NULL, 0}
@@ -252,6 +256,9 @@ options_result_t parse_options(int argc, char **argv, program_options_t *options
 		case OPTION_CGROUP_ROOT:
 			options->cgroup_root = optarg;
 			break;
+		case OPTION_CPU_SENSOR:
+			options->cpu_limit_sensor = optarg;
+			break;
 		default:
 			print_usage(argv[0]);
 			return OPTIONS_INVALID;
@@ -336,6 +343,13 @@ int check_required_options(const program_options_t *options)
 	if (needs_priv && is_empty(options->snmp_priv_pass))
 	{
 		fprintf(stderr, "Imposta la password di cifratura con -X o con ECC800_SNMP_PRIV_PASS.\n");
+		return -1;
+	}
+	if (options->cpu_limit_sensor != NULL &&
+	    !cpu_limit_sensor_valid(options->cpu_limit_sensor))
+	{
+		fprintf(stderr, "Sensore per la limitazione CPU non valido: %s\n",
+			options->cpu_limit_sensor);
 		return -1;
 	}
 	return 0;

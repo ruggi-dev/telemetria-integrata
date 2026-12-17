@@ -28,6 +28,7 @@ typedef struct {
 	int process_limit_dry_run;
 	int process_limit;
 	const char *cgroup_root;
+	const char *cpu_limit_sensor;
 } program_options_t;
 
 typedef enum
@@ -44,7 +45,8 @@ enum {
 	OPTION_WHITELIST,
 	OPTION_PROCESS_LIMIT_DRY_RUN,
 	OPTION_PROCESS_LIMIT,
-	OPTION_CGROUP_ROOT
+	OPTION_CGROUP_ROOT,
+	OPTION_CPU_SENSOR
 };
 
 void print_usage(const char *program);

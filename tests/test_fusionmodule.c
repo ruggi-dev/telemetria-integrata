@@ -231,6 +231,47 @@ static void test_missing_sensor_policy(void)
 	fclose(log_file);
 }
 
+static void test_cpu_sensor_selection(void)
+{
+	FILE *log_file = tmpfile();
+	CHECK(log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	monitor_t monitor = {.log = &log, .cpu_state = CPU_LIMIT_UNKNOWN};
+	fusion_module_metrics_t metrics;
+	initialize_metrics(&metrics, "Timeout SNMP");
+	size_t default_index = 0;
+	while (default_index < FUSION_SENSOR_COUNT &&
+	       strcmp(metrics.sensors[default_index].oid,
+		      CPU_LIMIT_TEMPERATURE_SENSOR_OID) != 0)
+	{
+		default_index++;
+	}
+	CHECK(default_index < FUSION_SENSOR_COUNT);
+	size_t chosen_index = default_index + 1;
+	CHECK(chosen_index < FUSION_SENSOR_COUNT);
+	snmp_metric_t *default_sensor = &metrics.sensors[default_index];
+	snmp_metric_t *chosen_sensor = &metrics.sensors[chosen_index];
+
+	CHECK(cpu_limit_sensor_valid(CPU_LIMIT_TEMPERATURE_SENSOR_OID) == 1);
+	CHECK(cpu_limit_sensor_valid(chosen_sensor->oid) == 1);
+	CHECK(cpu_limit_sensor_valid("HUAWEI-ECC-MIB::inesistente.0") == 0);
+	CHECK(cpu_limit_sensor_valid(NULL) == 0);
+
+	default_sensor->error[0] = '\0';
+	default_sensor->value = 40.0;
+	chosen_sensor->error[0] = '\0';
+	chosen_sensor->value = 37.0;
+	monitor.cpu_sensor_oid = chosen_sensor->oid;
+	CHECK(choose_cpu_state(&monitor, &metrics, "sensore scelto") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_NORMAL);
+
+	monitor.cpu_sensor_oid = NULL;
+	monitor.cpu_state = CPU_LIMIT_UNKNOWN;
+	CHECK(choose_cpu_state(&monitor, &metrics, "sensore predefinito") == EXIT_SUCCESS);
+	CHECK(monitor.cpu_state == CPU_LIMIT_HIGH);
+	CHECK(daemon_log_close(&log) == 0);
+}
+
 static void test_snmp_failure_alert(void)
 {
 	FILE *log_file = tmpfile();
@@ -1240,6 +1281,13 @@ static void test_cli_options(void)
 	CHECK(options.snmp_retries == 0);
 
 	memset(&options, 0, sizeof(options));
+	char *cpu_sensor[] = {"fusionmoduled", "--cpu-sensor",
+			      "HUAWEI-ECC-MIB::hwTempHumTempSensor.4124"};
+	CHECK(parse_test_args(&options, 3, cpu_sensor) == OPTIONS_OK);
+	CHECK(strcmp(options.cpu_limit_sensor,
+		     "HUAWEI-ECC-MIB::hwTempHumTempSensor.4124") == 0);
+
+	memset(&options, 0, sizeof(options));
 	char *bad_timeout[] = {"fusionmoduled", "-T", "0"};
 	CHECK(parse_test_args(&options, 3, bad_timeout) == OPTIONS_INVALID);
 	char *bad_retries[] = {"fusionmoduled", "-r", "-1"};
@@ -1306,6 +1354,11 @@ static void test_required_options(void)
 	CHECK(check_required_options(&options) == -1);
 	options.snmp_priv_pass = "password2";
 	CHECK(check_required_options(&options) == 0);
+
+	options.cpu_limit_sensor = CPU_LIMIT_TEMPERATURE_SENSOR_OID;
+	CHECK(check_required_options(&options) == 0);
+	options.cpu_limit_sensor = "HUAWEI-ECC-MIB::sensore.inesistente";
+	CHECK(check_required_options(&options) == -1);
 }
 
 static void test_csv_overwrite(void)
@@ -1339,6 +1392,7 @@ int main(void)
 	test_cpu_state_logging();
 	test_cpu_state_events();
 	test_missing_sensor_policy();
+	test_cpu_sensor_selection();
 	test_snmp_failure_alert();
 	test_snmp_reader_lifecycle();
 	test_snmp_stale_snapshot();

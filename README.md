@@ -220,6 +220,7 @@ L'agente si indica come argomento posizionale oppure con `-H`
 | `--whitelist file`         | whitelist dei processi protetti (predefinita `/etc/telemetria/whitelist.conf`) | - |
 | `--process-limit-dry-run`  | classifica i processi e scrive il risultato nel log, senza limitare nulla | - |
 | `--process-limit`          | limita la CPU di `user.slice` in base allo stato CPU (richiede root; esclusiva con la precedente) | - |
+| `--cpu-sensor oid`         | sensore usato per lo stato CPU e la limitazione (predefinito `HUAWEI-ECC-MIB::hwTempHumTempSensor.4123`) | - |
 | `--cgroup-root dir`        | radice dei cgroup v2 (predefinita `/sys/fs/cgroup`) | - |
 | `-V`, `--version`          | mostra la versione ed esce | - |
 | `-h`, `--help`             | mostra l'aiuto | - |
@@ -274,7 +275,10 @@ CSV e log finiscono in `/var/lib/telemetria/output/`.
 Quando la temperatura del sensore `hwTempHumTempSensor.4123` sale, il daemon
 riduce la CPU che possono usare **i processi degli utenti** (sessioni ssh,
 xrdp, desktop, comandi lanciati a mano). I servizi di sistema, il daemon stesso
-e i processi in whitelist non vengono mai limitati.
+e i processi in whitelist non vengono mai limitati. Il sensore si può cambiare
+con `--cpu-sensor oid` (predefinito `HUAWEI-ECC-MIB::hwTempHumTempSensor.4123`);
+deve essere uno dei 50 sensori configurati. La dashboard avviata con `-t` riceve
+lo stesso sensore per il comando `/limitazione`.
 
 La funzione si attiva con `--process-limit` (già presente nel servizio
 installato da `make install`). Senza l'opzione il daemon non tocca i cgroup.

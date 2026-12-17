@@ -67,6 +67,7 @@ int get_daemon_directory(char *daemon_dir, size_t size)
 }
 
 void run_telegram_monitor(const char *csv_path, int control_fd,
+				 const char *cpu_sensor_oid,
 				 const sigset_t *previous_mask)
 {
 
@@ -113,11 +114,13 @@ void run_telegram_monitor(const char *csv_path, int control_fd,
 	snprintf(control_fd_text, sizeof(control_fd_text), "%d", control_fd);
 	// Esegue l'eseguibile telegram-dashboard con gli argomenti specificati.
 	execl(dashboard_path, "telegram-dashboard", csv_path,
-	      TELEGRAM_CONTROL_OPTION, control_fd_text, NULL);
+	      TELEGRAM_CONTROL_OPTION, control_fd_text,
+	      TELEGRAM_CPU_SENSOR_OPTION, cpu_sensor_oid, NULL);
 
 	// Se l'esecuzione tramite il path completo fallisce, prova a eseguire telegram-dashboard dal PATH.
 	execlp("telegram-dashboard", "telegram-dashboard", csv_path,
-	       TELEGRAM_CONTROL_OPTION, control_fd_text, NULL);
+	       TELEGRAM_CONTROL_OPTION, control_fd_text,
+	       TELEGRAM_CPU_SENSOR_OPTION, cpu_sensor_oid, NULL);
 
 	perror("exec telegram-dashboard");
 	_exit(EXIT_FAILURE);
@@ -133,7 +136,8 @@ void run_telegram_monitor(const char *csv_path, int control_fd,
  *         eventuali errori di exec nel figlio non sono rilevati qui.
  */
 int launch_telegram_monitor(daemon_resources_t *resources,
-				   const char *csv_path, daemon_log_t *log)
+				   const char *csv_path, const char *cpu_sensor_oid,
+				   daemon_log_t *log)
 {
 	int control_sockets[2];
 	int socket_status = socketpair(AF_UNIX, SOCK_STREAM, 0, control_sockets);
@@ -189,7 +193,7 @@ int launch_telegram_monitor(daemon_resources_t *resources,
 				close(fd);
 			}
 		}
-		run_telegram_monitor(csv_path, control_sockets[1], &previous_mask);
+		run_telegram_monitor(csv_path, control_sockets[1], cpu_sensor_oid, &previous_mask);
 	}
 
 	close(control_sockets[1]); // chiudi il lato del figlio del socketpair nel padre

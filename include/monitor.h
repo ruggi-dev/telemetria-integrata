@@ -65,6 +65,9 @@ typedef struct {
 	const char *cgroup_root;
 	/* Ultima percentuale scritta con successo in user.slice/cpu.max; -1 se nessuna. */
 	int applied_limit_pct;
+
+	/* Sensore per lo stato CPU; NULL usa il predefinito delle soglie termiche. */
+	const char *cpu_sensor_oid;
 } monitor_t;
 
 /* Numero di campioni SNMP falliti di fila oltre il quale si registra l'avviso. */
