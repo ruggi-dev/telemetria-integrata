@@ -60,11 +60,11 @@ int main(int argc, char **argv)
 		.cgroup_root = CGROUP_ROOT_DEFAULT,
 	};
 
-	options_result_t parsed = parse_options(argc, argv, &options);
-	if (parsed == OPTIONS_HELP_SHOWN || parsed == OPTIONS_VERSION_SHOWN) {
+	options_result_t parse_options_res = parse_options(argc, argv, &options);
+	if (parse_options_res == OPTIONS_HELP_SHOWN || parse_options_res == OPTIONS_VERSION_SHOWN) {
 		return EXIT_SUCCESS;
 	}
-	if (parsed == OPTIONS_INVALID) {
+	if (parse_options_res == OPTIONS_INVALID) {
 		return EXIT_FAILURE;
 	}
 

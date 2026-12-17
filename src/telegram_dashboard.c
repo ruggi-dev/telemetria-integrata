@@ -24,7 +24,7 @@
 #define ALARM_HISTORY_LIMIT 10
 #define ALARM_HISTORY_ENTRY_SIZE 768
 #define ALARM_HISTORY_SIZE (ALARM_HISTORY_LIMIT * ALARM_HISTORY_ENTRY_SIZE + 128)
-#define TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS 5
+#define TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS 10
 #define TELEGRAM_CONNECT_TIMEOUT_SECONDS 5L
 #define TELEGRAM_REQUEST_TIMEOUT_SECONDS 10L
 #define DAEMON_CONTROL_ERROR (-1)
@@ -40,7 +40,7 @@ static const char command_help[] =
 	"/limitazione - livello di limitazione CPU\n"
 	"/allarmi - ultimi allarmi\n"
 	"/dashboard - campione completo\n"
-	"/aiuto - questo elenco";
+	"/aiuto - mostra questo elenco";
 
 enum {
 	CSV_TIMESTAMP,

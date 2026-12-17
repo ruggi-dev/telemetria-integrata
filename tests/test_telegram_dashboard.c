@@ -480,13 +480,15 @@ static void test_live_commands(void)
 				       "unused", &offset, &retry_seconds, &connection,
 				       &sample, 1, &live_view, &dashboard, &delivery, 30) == 0);
 	CHECK(offset == 10 && live_view.view == VIEW_NONE && live_view.pending == 0);
-	CHECK(dashboard.message_id == 42 && dashboard.pending == 0 && dashboard.next_send == 35);
+	CHECK(dashboard.message_id == 42 && dashboard.pending == 0);
+	CHECK(dashboard.next_send ==
+	      30 + TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS);
 	const char *dashboard_no_sample =
 		"{\"ok\":true,\"result\":[{\"update_id\":10,\"message\":"
 		"{\"chat\":{\"id\":123},\"text\":\"/dashboard\"}}]}";
 	CHECK(process_telegram_updates(dashboard_no_sample, 200, base, "TEST", "123", 123,
 				       "unused", &offset, &retry_seconds, &connection,
-				       &sample, 0, &live_view, &dashboard, &delivery, 40) == 0);
+				       &sample, 0, &live_view, &dashboard, &delivery, 30 + 2 * TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS) == 0);
 	CHECK(offset == 11 && dashboard.message_id == 42);
 	dashboard_context_t context = {
 		.api_base = base,
@@ -510,7 +512,7 @@ static void test_live_commands(void)
 		"{\"chat\":{\"id\":123},\"text\":\"/dashboard\"}}]}";
 	CHECK(process_telegram_updates(failed_dashboard, 200, base, "TEST", "123", 123,
 				       "unused", &offset, &retry_seconds, &connection,
-				       &sample, 1, &live_view, &dashboard, &delivery, 50) == -1);
+				       &sample, 1, &live_view, &dashboard, &delivery, 30 + 3 * TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS) == -1);
 	CHECK(offset == 11 && dashboard.message_id == 99 && dashboard.pending == 1);
 	CHECK(live_view.view == VIEW_SYSTEM && live_view.message_id == 43);
 	curl_global_cleanup();

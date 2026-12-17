@@ -122,12 +122,26 @@ snmp_config_t snmp_config_from_options(const program_options_t *options)
 	return config;
 }
 
-// Funzione per analizzare le opzioni della riga di comando, ritorna un valore di tipo options_result_t
-options_result_t parse_options(int argc,
-				      char **argv,
-				      program_options_t *options)
+// Analizza le opzioni della riga di comando e restituisce un options_result_t.
+//
+// Opzioni disponibili:
+//   --interval, -i              Intervallo tra le misurazioni, in secondi.
+//   --duration, -d              Durata totale delle misurazioni, in secondi.
+//   --timeout, -T               Timeout delle operazioni SNMP, in secondi.
+//   --telegram, -t              Invia notifiche tramite Telegram.
+//   --check                     Esegue un controllo della configurazione.
+//   --whitelist                 Specifica il file della whitelist.
+//   --process-limit-dry-run     Simula l'applicazione del limite dei processi.
+//   --process-limit             Applica il limite dei processi.
+//   --cgroup-root               Specifica la directory radice dei cgroup.
+//   --version, -V               Mostra la versione del programma.
+//   --help, -h                  Mostra le istruzioni d'uso.
+options_result_t parse_options(int argc, char **argv, program_options_t *options)
 {
-	static const struct option long_options[] = {
+		// Definizione delle opzioni lunghe per getopt_long
+		// name, has_arg, flag, val
+	static const struct option long_options[] = 
+	{
 		{"interval", required_argument, NULL, 'i'},
 		{"duration", required_argument, NULL, 'd'},
 		{"timeout", required_argument, NULL, 'T'},
@@ -141,19 +155,20 @@ options_result_t parse_options(int argc,
 		{"help", no_argument, NULL, 'h'},
 		{NULL, 0, NULL, 0}
 	};
+	// Stringa delle opzioni corte per getopt_long
 	const char *option_string = "H:M:m:o:i:d:u:l:a:A:x:X:r:T:E:thV";
 	int host_from_flag = 0;
 	int option;
+	optind = 0; // Indice di lettura degli argomenti da getopt_long
 
-	// optind = 0 riinizializza getopt, utile quando la funzione viene chiamata piu volte
-	optind = 0;
 	while ((option = getopt_long(argc, argv, option_string, long_options, NULL)) != -1)
 	{
+		// Assegna i valori delle opzioni alle rispettive variabili della struttura options
 		switch (option)
 		{
 		case 'H':
 			options->ecc_host = optarg;
-			host_from_flag = 1;
+			host_from_flag = 1;// Indica che l'host è stato specificato tramite flag -H
 			break;
 		case 'M':
 			options->mib_dir = optarg;
@@ -216,7 +231,13 @@ options_result_t parse_options(int argc,
 		case 't':
 			options->enable_telegram_monitor = 1;
 			break;
-		case OPTION_CHECK:
+		case 'V':
+			printf("fusionmoduled %s\n", FUSIONMODULE_MONITOR_VERSION);
+			return OPTIONS_VERSION_SHOWN;
+		case 'h':
+			print_usage(argv[0]);
+			return OPTIONS_HELP_SHOWN;
+		case OPTION_CHECK: 
 			options->check_only = 1;
 			break;
 		case OPTION_WHITELIST:
@@ -231,24 +252,20 @@ options_result_t parse_options(int argc,
 		case OPTION_CGROUP_ROOT:
 			options->cgroup_root = optarg;
 			break;
-		case 'V':
-			printf("fusionmoduled %s\n", FUSIONMODULE_MONITOR_VERSION);
-			return OPTIONS_VERSION_SHOWN;
-		case 'h':
-			print_usage(argv[0]);
-			return OPTIONS_HELP_SHOWN;
 		default:
 			print_usage(argv[0]);
 			return OPTIONS_INVALID;
 		}
 	}
 
+	/*CONTROLLI OPZIONI CONFLITTUALI */
 	if (options->process_limit && options->process_limit_dry_run)
 	{
 		fprintf(stderr, "--process-limit e --process-limit-dry-run non si possono usare insieme.\n");
 		return OPTIONS_INVALID;
 	}
 
+	// Se ci sono argomenti rimanenti, considerali come l'host ECC
 	if (optind < argc)
 	{
 		if (argc - optind > 1)
