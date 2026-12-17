@@ -9,8 +9,11 @@
 #include <time.h>
 #include <unistd.h>
 
+
+
 /**
  * Formatta l'ora locale corrente secondo il formato strftime indicato.
+ * es. "output/fusionmoduled_%d_%m_%Y_%H_%M_%S.log"
  * @return 0 se riesce, -1 dopo aver stampato l'errore.
  */
 static int format_local_now(char *buffer, size_t size, const char *format)
@@ -42,20 +45,21 @@ int daemon_log_open(daemon_log_t *log)
 		errno = EINVAL;
 		return -1;
 	}
+	// 0755 rwx per il proprietario, rx per gruppo e altri
 	int mkdir_status = mkdir("output", 0755);
-	if (mkdir_status != 0 && errno != EEXIST) {
+	if (mkdir_status != 0 && errno != EEXIST) // Se esiste già
+	{
 		perror("output");
 		return -1;
 	}
 
-	/* Le X finali sono sostituite da mkstemps con un suffisso univoco. */
 	int name_status = format_local_now(log->filepath, sizeof(log->filepath),
-					   "output/fusionmoduled_%Y-%m-%d_%H-%M-%S_XXXXXX.log");
+					   "output/fusionmoduled_%d_%m_%Y_%H_%M_%S.log");
 	if (name_status != 0) {
 		return -1;
 	}
 
-	int fd = mkostemps(log->filepath, 4, O_CLOEXEC);
+	int fd = open(log->filepath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		perror(log->filepath);
 		return -1;

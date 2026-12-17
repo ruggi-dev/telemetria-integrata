@@ -573,7 +573,10 @@ I test (`make test`) usano una `/proc` finta e un albero cgroup finto in
 ## Metriche, allarmi e file prodotti
 
 Il programma crea `output/` nella directory corrente se necessario e scrive un
-CSV e un log con nomi univoci. Ogni ciclo ha le colonne `timestamp`, `origine`,
+log chiamato `fusionmoduled_DD_MM_YYYY_HH_MM_SS.log`; il CSV predefinito usa lo
+stesso nome con estensione `.csv`. Il log non viene sovrascritto: se esiste già
+un log con lo stesso timestamp al secondo, l'avvio fallisce. Ogni ciclo ha le
+colonne `timestamp`, `origine`,
 `metrica`, `valore`, `unita` ed `errore`: due righe per CPU/I/O locali, una per
 ognuno dei 50 OID del raccoglitore SNMP e tre conteggi (`alarms_critical`,
 `alarms_major`, `alarms_minor`). Il timestamp identifica l'inizio del campione;

@@ -4,9 +4,12 @@
 #include <stdio.h>
 #include <time.h>
 
+#define MAX_LOG_PATH 256
+
+// FILE *file, char filepath[]
 typedef struct {
 	FILE *file;
-	char filepath[256];
+	char filepath[MAX_LOG_PATH];
 } daemon_log_t;
 
 /* Apre il file di log con timestamp. Ritorna 0 su successo, -1 su errore. */

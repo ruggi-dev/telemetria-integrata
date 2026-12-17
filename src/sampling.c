@@ -424,7 +424,7 @@ int take_sample(monitor_t *monitor)
 	}
 
 	double cpu_percent = metrics_cpu_usage_percent(&monitor->previous_cpu, &current_cpu);
-	double io_mbps = metrics_io_throughput_mbps(&monitor->previous_io, &current_io, elapsed_seconds);
+	double io_mbps = 0; //metrics_io_throughput_mbps(&monitor->previous_io, &current_io, elapsed_seconds);
 
 	//controlla se NaN o infinito
 	int cpu_is_valid = isfinite(cpu_percent);
@@ -651,6 +651,7 @@ int run_sampling_loop(monitor_t *monitor)
 	while (!stopping)
 	{
 		int finish_comes_first = finish_is_before_next_sample(monitor);
+		// Determina quale scadenza verrà raggiunta per prima: la fine della durata o il prossimo campione.
 		const struct timespec *wakeup = &monitor->deadline;
 		if (finish_comes_first)
 		{

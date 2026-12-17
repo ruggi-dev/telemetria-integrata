@@ -78,6 +78,7 @@ int install_stop_handlers(void)
 	action.sa_handler = handle_stop_signal;
 	sigemptyset(&action.sa_mask);
 
+	// Chiama handle stop signal quando ricevi SIGINT o SIGTERM
 	int int_status = sigaction(SIGINT, &action, NULL);
 	if (int_status != 0) {
 		return -1;

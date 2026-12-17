@@ -235,8 +235,16 @@ int stop_telegram_monitor(daemon_resources_t *resources, int exit_status)
 	ssize_t sent = send(resources->telegram_control_fd, &reason, 1, MSG_NOSIGNAL);
 	if (sent != 1)
 	{
-		perror("Notifica arresto monitor Telegram");
-		exit_status = EXIT_FAILURE;
+		if (errno == EPIPE)
+		{
+			/* Il monitor ha già chiuso il canale: l'esito dipende dal suo stato di uscita. */
+			fprintf(stderr, "Monitor Telegram: canale già chiuso prima della notifica di arresto.\n");
+		}
+		else
+		{
+			perror("Notifica arresto monitor Telegram");
+			exit_status = EXIT_FAILURE;
+		}
 	}
 	int close_status = close(resources->telegram_control_fd);
 	if (close_status != 0)

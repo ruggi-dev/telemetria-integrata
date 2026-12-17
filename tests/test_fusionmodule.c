@@ -13,6 +13,7 @@ static int test_synch_response(netsnmp_session *session, netsnmp_pdu *request,
 #include <arpa/inet.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1049,6 +1050,32 @@ static void test_telegram_shutdown_failure(void)
 	}
 }
 
+static void test_telegram_already_stopped(void)
+{
+	const int child_codes[] = {0, 1};
+	const int expected[] = {EXIT_SUCCESS, EXIT_FAILURE};
+	for (size_t i = 0; i < sizeof(child_codes) / sizeof(child_codes[0]); i++) {
+		int control[2];
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+		pid_t child = fork();
+		CHECK(child >= 0);
+		if (child == 0) {
+			close(control[0]);
+			close(control[1]);
+			_exit(child_codes[i]);
+		}
+		CHECK(close(control[1]) == 0);
+		/* Attende la chiusura del lato del figlio senza dipendere da un'attesa a tempo. */
+		struct pollfd peer = {.fd = control[0], .events = 0};
+		CHECK(poll(&peer, 1, 10000) == 1);
+		CHECK((peer.revents & POLLHUP) != 0);
+		daemon_resources_t resources = {
+			.telegram_monitor_pid = child, .telegram_control_fd = control[0]
+		};
+		CHECK(stop_telegram_monitor(&resources, EXIT_SUCCESS) == expected[i]);
+	}
+}
+
 static void test_snmp_priv_protocols(void)
 {
 	const char *protocols[] = {"AES-192", "AES-256"};
@@ -1330,6 +1357,7 @@ int main(void)
 	test_monitor_setup_errors();
 	test_coordinated_shutdown();
 	test_telegram_shutdown_failure();
+	test_telegram_already_stopped();
 	test_snmp_priv_protocols();
 	test_snmp_timeout();
 	test_non_negative_int();

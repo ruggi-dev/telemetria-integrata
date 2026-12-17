@@ -500,7 +500,7 @@ static void test_live_commands(void)
 		.connection = connection
 	};
 	context.dashboard.pending = 1;
-	double now = 45;
+	double now = 30 + 3 * TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS;
 	CHECK(send_pending_dashboard(&context, &now) == 0);
 	CHECK(context.dashboard.message_id == 42 && context.dashboard.pending == 0);
 	live_view.view = VIEW_SYSTEM;
@@ -573,8 +573,10 @@ static int serve_test_request_either(int listener, int editing, const char *expe
 		break;
 	}
 	CHECK(expected != 0 && used >= expected);
+	if (getenv("DASHBOARD_TEST_DEBUG") != NULL)
+		fprintf(stderr, "DEBUG richiesta: %.160s\n", request);
 	CHECK(strstr(request, !editing ? "POST /botTEST/sendMessage " :
-		     "POST /botTEST/editMessageText ") != NULL);
+	     "POST /botTEST/editMessageText ") != NULL);
 	CHECK(strstr(request, "name=\"chat_id\"") != NULL);
 	CHECK(strstr(request, "name=\"text\"") != NULL);
 	int matches_expected = strstr(request, expected_text) != NULL;
