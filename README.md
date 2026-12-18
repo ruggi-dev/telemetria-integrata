@@ -29,17 +29,18 @@ non viene più usato per la limitazione della CPU.
 Il programma legge `/proc/stat`, `/proc/diskstats` e `/sys/dev/block`, quindi
 non funziona come applicazione nativa Windows.
 
-Su Ubuntu o Ubuntu in WSL 2 installa gli strumenti e le librerie per entrambi
-i programmi:
+Su Ubuntu o Ubuntu in WSL 2 installa gli strumenti e le librerie per il
+daemon e per la dashboard Telegram:
 
 ```bash
 sudo apt update
-sudo apt install build-essential pkg-config libsnmp-dev libcurl4-openssl-dev libjson-c-dev
+sudo apt install build-essential pkg-config libsnmp-dev python3 python3-requests
 ```
 
 ## Compilazione
 
-Dalla cartella del progetto compila il monitor e la dashboard Telegram:
+Dalla cartella del progetto compila il monitor (la dashboard Telegram è in
+Python e non va compilata):
 
 ```bash
 make
@@ -48,28 +49,28 @@ make
 Per eseguire i test:
 
 ```bash
-make check                    # tutti i test
-make test                     # solo il daemon
-make test-telegram-dashboard  # solo la dashboard
+make check          # tutti i test
+make test           # solo il daemon
+make test-python    # solo la dashboard
 ```
 
 `make check` esegue entrambe le suite; `make test` verifica il daemon e
-`make test-telegram-dashboard` la dashboard. I test non interrogano la centralina reale: il timeout SNMP viene
+`make test-python` la dashboard. I test non interrogano la centralina reale: il timeout SNMP viene
 verificato con un socket UDP locale. Per il daemon e i test SNMP serve il MIB
 Huawei in `$HOME/MIB`; per il daemon si può scegliere un'altra directory con
-`-M`, mentre per i test si usa `ECC_MIB_DIR`.
+`-M`, mentre per i test si usa `ECC_MIB_DIR`. I test della dashboard usano un
+server HTTP locale e non contattano Telegram.
 
-Il Makefile crea `build/fusionmoduled` e `build/telegram-dashboard`.
-Per compilare solo il daemon, senza le librerie Telegram, usare
-`make fusionmoduled`; per la sola dashboard `make telegram-dashboard`.
+Il Makefile crea `build/fusionmoduled`. La dashboard si trova già pronta in
+`python/telegram-dashboard` e richiede solo Python 3; non esiste una build
+separata.
 
 Ogni sorgente viene compilato in un file oggetto in `build/obj/`. Le
 dipendenze dagli header sono generate in automatico (`-MMD -MP`), quindi dopo
 una modifica vengono ricompilati solo i file interessati. Le librerie esterne
-(Net-SNMP, libcurl, json-c) sono trovate con `pkg-config`, che deve essere
-installato.
+(Net-SNMP) sono trovate con `pkg-config`, che deve essere installato.
 
-Entrambi i programmi usano le stesse opzioni:
+Le opzioni di compilazione del daemon sono:
 
 | Gruppo | Opzioni |
 |---|---|
@@ -104,7 +105,9 @@ in `output/`. Le altre cartelle hanno queste funzioni:
 | `scripts/` | strumenti ausiliari: `ecc-check` (lettura SNMP dei sensori) e `csv_analysis.py` (statistiche di un CSV) |
 | `scripts/analisi/` | analisi già fatte sui CSV del daemon: script Python e relativi risultati |
 | `packaging/systemd/` | unit del daemon e slice protetta, copiate da `make install` in `/etc/systemd/system` |
-| `packaging/telemetria/` | modelli di `whitelist.conf` e `env`, copiati da `make install` in `/etc/telemetria` |
+| `packaging/telemetry/` | modelli di `whitelist.conf` e `env`, copiati da `make install` in `/etc/telemetria` |
+| `python/` | dashboard Telegram: script `telegram-dashboard`, pacchetto `telemetry_dashboard` e test |
+| `src/old/` | vecchio programma C della dashboard, ritirato e non più compilato |
 
 ### Struttura dei sorgenti
 
@@ -129,7 +132,6 @@ proprio header `include/<modulo>.h`.
 | `cgroup_limit.c` | limite CPU su `user.slice/cpu.max`, slice protetta, controlli di avvio |
 | `daemon_log.c` | log del daemon |
 | `cli.c` | conversione dei valori numerici delle opzioni |
-| `telegram_dashboard.c` | programma separato della dashboard Telegram |
 
 I tipi condivisi sono in `include/monitor.h` (stato del ciclo, `monitor_t`),
 `include/alarms.h` (tracker allarmi), `include/options.h` (opzioni del
@@ -530,7 +532,7 @@ con `(in user.slice)`.
 | `Stato CPU aggiornato: ...` | `STATO CPU: <nuovo stato>` | cambio di stato CPU |
 | `Processo N spostato in telemetria-protected.slice.` | `PROCESSI PROTETTI SPOSTATI` | protetto trovato in `user.slice` |
 | `cpu.max di user.slice modificato dall'esterno: limite riscritto.` | - | valore cambiato da altri |
-| `Scansione processi: ...` | - | riepilogo di ogni scansione |
+| `Scansione processi: ...` | - | riepilogo della prima scansione, ai cambi di stato CPU e quando vengono spostati processi |
 
 I messaggi Telegram passano dal file eventi `*.alarms.log`, come quelli della
 centralina.
@@ -725,11 +727,10 @@ anche sul telefono. Le etichette sono abbreviate
 (es. `Mandata 4121`, `UPS P.out 4118`, `Batt car. 4119`) e un valore assente è
 indicato come `n.d.`.
 
-Per compilare soltanto la dashboard e verificarne i test:
+La dashboard è scritta in Python e non va compilata. Per eseguire i suoi test:
 
 ```bash
-make telegram-dashboard
-make test-telegram-dashboard
+make test-python
 ```
 
 Occorrono un bot Telegram e una chat che abbia gia avviato una conversazione
@@ -747,7 +748,9 @@ Telegram e usa:
 ```
 
 Il daemon cerca `telegram-dashboard` nella stessa directory del proprio
-eseguibile e, se necessario, nel `PATH`. La dashboard è un processo separato:
+eseguibile e, se necessario, nel `PATH`. Da sorgenti la dashboard non è in
+`build/`: occorre installarla con `make install` oppure assicurarsi che
+`python/telegram-dashboard` sia raggiungibile dal `PATH`. La dashboard è un processo separato:
 se il processo figlio non riesce a eseguirla, il daemon continua la raccolta;
 se invece la creazione del processo figlio fallisce, l'avvio del daemon
 termina con errore.
@@ -766,7 +769,7 @@ In alternativa, avvia il daemon senza `-t`, quindi avvia la dashboard in un
 secondo terminale, indicando il percorso mostrato dal daemon dopo `CSV:`:
 
 ```bash
-./build/telegram-dashboard percorso/del/file.csv
+python/telegram-dashboard percorso/del/file.csv
 ```
 
 Il corrispondente file `percorso/del/file.alarms.log` deve esistere: viene
@@ -790,9 +793,10 @@ log eventi circa ogni secondo. All'avvio la dashboard invia l'elenco dei comandi
 
 Le viste riportano l'ora del campione e non interrogano direttamente l'ECC800:
 usano i dati raccolti dal daemon. La dashboard principale viene aggiornata al
-massimo ogni cinque secondi, configurabili tramite la macro
-`TELEGRAM_DASHBOARD_UPDATE_INTERVAL_SECONDS` in `src/telegram_dashboard.c`.
-La vista di categoria viene aggiornata al massimo ogni due secondi.
+massimo ogni dieci secondi, configurabili tramite
+`DASHBOARD_UPDATE_INTERVAL_SECONDS` in `python/telemetry_dashboard/config.py`.
+La vista di categoria viene aggiornata al massimo ogni dieci secondi
+(`LIVE_VIEW_UPDATE_INTERVAL_SECONDS` nello stesso file).
 Rete e limiti Telegram possono ritardare gli aggiornamenti; se il daemon si
 arresta, l'ora del campione rimane invariata. I messaggi delle viste
 precedenti rimangono in chat come fotografie non aggiornate.
@@ -831,8 +835,9 @@ la dashboard riprova e usa il campione piu recente, rispettando l'eventuale
 `retry_after` ricevuto. Durante un limite HTTP 429 sospende tutte le richieste
 del bot fino alla scadenza indicata, inclusi aggiornamenti e comandi.
 Le richieste Telegram hanno un timeout di connessione di 5 secondi e un timeout
-complessivo di 10 secondi, configurabili tramite le macro in
-`src/telegram_dashboard.c`; richieste lente possono ritardare gli aggiornamenti.
+complessivo di 10 secondi, configurabili in
+`python/telemetry_dashboard/config.py` (`CONNECT_TIMEOUT_SECONDS` e
+`REQUEST_TIMEOUT_SECONDS`); richieste lente possono ritardare gli aggiornamenti.
 Gli errori sono riportati sul terminale della
 dashboard. Se una risposta di creazione viene persa dopo che Telegram ha
 accettato il messaggio, un tentativo successivo puo creare un duplicato.

@@ -113,6 +113,9 @@ static void set_test_oids(void)
 	}
 }
 
+/* Conta le righe del file di log che contengono text. */
+static int count_lines(FILE *file, const char *text);
+
 static void test_cpu_limit_state(void)
 {
 	FILE *log_file = tmpfile();
@@ -176,9 +179,17 @@ static void test_cpu_limit_state(void)
 	CHECK(monitor.cpu_state == CPU_LIMIT_NORMAL);
 
 	monitor.cpu_state = CPU_LIMIT_HIGH;
+	int missing_before = count_lines(log_file, "non disponibile al campione");
+	int recovered_before = count_lines(log_file, "di nuovo disponibile");
 	strcpy(sensor->error, "Timeout SNMP");
 	CHECK(choose_cpu_state(&monitor, &metrics, "errore") == EXIT_SUCCESS);
 	CHECK(monitor.cpu_state == CPU_LIMIT_HIGH);
+	CHECK(choose_cpu_state(&monitor, &metrics, "errore2") == EXIT_SUCCESS);
+	CHECK(count_lines(log_file, "non disponibile al campione") == missing_before + 1);
+	sensor->error[0] = '\0';
+	sensor->value = 37.0;
+	CHECK(choose_cpu_state(&monitor, &metrics, "ritorno") == EXIT_SUCCESS);
+	CHECK(count_lines(log_file, "di nuovo disponibile") == recovered_before + 1);
 	monitor.cpu_state = (cpu_limit_state_t)999;
 	CHECK(choose_cpu_state(&monitor, &metrics, "stato invalido") == EXIT_FAILURE);
 	CHECK(monitor.cpu_state == (cpu_limit_state_t)999);
@@ -345,7 +356,7 @@ static void test_snmp_reader_lifecycle(void)
 {
 	snmp_client_close();
 	snmp_reader_t reader;
-	CHECK(snmp_reader_start(&reader, 1, 1) == 0);
+	CHECK(initialize_snmp_reader(&reader, 1, 1) == 0);
 
 	fusion_module_metrics_t metrics;
 	int status = 0;
@@ -453,6 +464,36 @@ static void test_snmp_stale_snapshot(void)
 	fclose(log_file);
 	fclose(csv);
 	fclose(events);
+}
+
+static void test_snmp_error_logging(void)
+{
+	FILE *log_file = tmpfile();
+	CHECK(log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	monitor_t monitor = {.log = &log};
+	fusion_module_metrics_t metrics;
+	initialize_metrics(&metrics, "Timeout SNMP");
+
+	/* Errore di richiesta: una sola riga anche su campioni ripetuti. */
+	CHECK(log_snmp_errors(&monitor, &metrics, -1) == EXIT_SUCCESS);
+	CHECK(log_snmp_errors(&monitor, &metrics, -1) == EXIT_SUCCESS);
+	CHECK(count_lines(log_file, "ERRORE SNMP: Timeout SNMP") == 1);
+
+	/* Richiesta riuscita con un sensore in errore: una riga, poi il rientro. */
+	initialize_metrics(&metrics, "");
+	CHECK(strlen(metrics.sensors[1].oid) > 0);
+	CHECK(strcmp(metrics.sensors[1].error, "") == 0);
+	snprintf(metrics.sensors[1].error, sizeof(metrics.sensors[1].error), "Bad value");
+	CHECK(log_snmp_errors(&monitor, &metrics, 0) == EXIT_SUCCESS);
+	CHECK(log_snmp_errors(&monitor, &metrics, 0) == EXIT_SUCCESS);
+	CHECK(count_lines(log_file, "Lettura SNMP ripristinata.") == 1);
+	CHECK(count_lines(log_file, "ERRORE SNMP HUAWEI-ECC-MIB::") == 1);
+	metrics.sensors[1].error[0] = '\0';
+	CHECK(log_snmp_errors(&monitor, &metrics, 0) == EXIT_SUCCESS);
+	CHECK(count_lines(log_file, "di nuovo disponibile.") == 1);
+
+	CHECK(daemon_log_close(&log) == 0);
 }
 
 static void test_cpu_state_logging(void)
@@ -586,6 +627,55 @@ static void test_csv_escaping(void)
 	CHECK(fclose(csv) == 0);
 }
 
+static void test_csv_large_values(void)
+{
+	FILE *csv = tmpfile();
+	CHECK(csv != NULL);
+	CHECK(write_decimal_row(csv, "t", "system", "big", 1e300, "x") == 0);
+	CHECK(fflush(csv) == 0);
+	CHECK(fseek(csv, 0, SEEK_SET) == 0);
+	char line[256];
+	CHECK(fgets(line, sizeof(line), csv) != NULL);
+	CHECK(strstr(line, "1.000000e+300") != NULL);
+	CHECK(fclose(csv) == 0);
+
+	FILE *snmp_csv = tmpfile();
+	FILE *log_file = tmpfile();
+	CHECK(snmp_csv != NULL && log_file != NULL);
+	daemon_log_t log = {.file = log_file};
+	fusion_module_metrics_t metrics;
+	initialize_metrics(&metrics, "Timeout SNMP");
+	metrics.sensors[0].error[0] = '\0';
+	metrics.sensors[0].value = 1e300;
+	CHECK(write_snmp_rows(snmp_csv, "t", &metrics) == 0);
+	CHECK(fflush(snmp_csv) == 0);
+	CHECK(fseek(snmp_csv, 0, SEEK_SET) == 0);
+	CHECK(fgets(line, sizeof(line), snmp_csv) != NULL);
+	CHECK(strstr(line, "\"1.000000e+300\",\"") != NULL);
+	CHECK(fclose(snmp_csv) == 0);
+	CHECK(daemon_log_close(&log) == 0);
+}
+
+static void test_log_output_not_directory(void)
+{
+	char dir[] = "/tmp/fusion-log-out-XXXXXX";
+	CHECK(mkdtemp(dir) != NULL);
+	char previous[PATH_MAX];
+	CHECK(getcwd(previous, sizeof(previous)) != NULL);
+	CHECK(chdir(dir) == 0);
+	FILE *blocker = fopen("output", "w");
+	CHECK(blocker != NULL);
+	CHECK(fclose(blocker) == 0);
+	daemon_log_t log = {0};
+	int opened = daemon_log_open(&log);
+	char path[PATH_MAX];
+	CHECK(snprintf(path, sizeof(path), "%s/output", dir) > 0);
+	CHECK(chdir(previous) == 0);
+	CHECK(opened == -1);
+	CHECK(unlink(path) == 0);
+	CHECK(rmdir(dir) == 0);
+}
+
 static void test_snmp_values(void)
 {
 	set_test_oids();
@@ -661,8 +751,8 @@ static void test_csv_output(void)
 	fusion_module_metrics_t metrics;
 	alarm_counts_t alarms = {.critical = 1, .major = 2, .minor = 3};
 	initialize_metrics(&metrics, "Timeout SNMP");
-	CHECK(write_cycle_results(csv, &log, "2026-01-02 03:04:05.123", 42, 0.5,
-				  &metrics, &alarms, -1) == 0);
+	CHECK(write_cycle_results(csv, "2026-01-02 03:04:05.123", 42, 0.5,
+				  &metrics, &alarms) == 0);
 	CHECK(fseek(csv, 0, SEEK_SET) == 0);
 	char line[1024];
 	CHECK(fgets(line, sizeof(line), csv) != NULL);
@@ -1396,8 +1486,11 @@ int main(void)
 	test_snmp_failure_alert();
 	test_snmp_reader_lifecycle();
 	test_snmp_stale_snapshot();
+	test_snmp_error_logging();
 	test_parse_seconds();
 	test_csv_escaping();
+	test_csv_large_values();
+	test_log_output_not_directory();
 	test_snmp_values();
 	test_snmp_invalid_values();
 	test_system_metrics();

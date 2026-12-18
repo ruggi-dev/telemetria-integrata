@@ -4,7 +4,7 @@
 CC       ?= gcc
 PKG_CONFIG ?= pkg-config
 
-# Opzioni comuni a entrambi i programmi.
+# Opzioni di compilazione del daemon.
 WARNINGS  = -Wall -Wextra -Wformat -Werror=format-security
 HARDENING = -fstack-protector-strong -fstack-clash-protection -fcf-protection
 CFLAGS   ?= -O2 -g
@@ -18,16 +18,12 @@ ALL_CPPFLAGS = -Iinclude -D_GNU_SOURCE -MMD -MP $(CPPFLAGS)
 # Librerie esterne tramite pkg-config.
 NETSNMP_CFLAGS   := $(shell $(PKG_CONFIG) --cflags netsnmp)
 NETSNMP_LIBS     := $(shell $(PKG_CONFIG) --libs netsnmp) -lssl -lcrypto -lm
-TELEGRAM_CFLAGS  := $(shell $(PKG_CONFIG) --cflags libcurl json-c)
-TELEGRAM_LIBS    := $(shell $(PKG_CONFIG) --libs libcurl json-c)
 
 BUILD_DIR = build
 OBJ_DIR   = $(BUILD_DIR)/obj
 
 DAEMON_TARGET        = $(BUILD_DIR)/fusionmoduled
 FUSION_TEST_TARGET   = $(BUILD_DIR)/test-fusionmodule
-TELEGRAM_TARGET      = $(BUILD_DIR)/telegram-dashboard
-TELEGRAM_TEST_TARGET = $(BUILD_DIR)/test-telegram-dashboard
 
 # Moduli del daemon, condivisi con il test.
 MODULE_SRCS = src/signals.c src/time_utils.c src/alarms.c src/csv_writer.c \
@@ -40,27 +36,28 @@ LIB_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(MODULE_SRCS) $(COMMON_SRCS))
 DAEMON_OBJS        = $(OBJ_DIR)/fusionmoduled.o $(OBJ_DIR)/snmp_metrics.o $(LIB_OBJS)
 # Il test include fusionmoduled.c e snmp_metrics.c (main rinominato, mock SNMP).
 FUSION_TEST_OBJS   = $(OBJ_DIR)/test_fusionmodule.o $(LIB_OBJS)
-TELEGRAM_OBJS      = $(OBJ_DIR)/telegram_dashboard.o
-# Il test include telegram_dashboard.c.
-TELEGRAM_TEST_OBJS = $(OBJ_DIR)/test_telegram_dashboard.o
 
-ALL_OBJS = $(DAEMON_OBJS) $(FUSION_TEST_OBJS) $(TELEGRAM_OBJS) $(TELEGRAM_TEST_OBJS)
+ALL_OBJS = $(DAEMON_OBJS) $(FUSION_TEST_OBJS)
 
-.PHONY: all clean install uninstall test check fusionmoduled telegram-dashboard test-telegram-dashboard
+.PHONY: all clean install uninstall test check fusionmoduled test-python python-dashboard
 
-all: $(DAEMON_TARGET) $(TELEGRAM_TARGET)
+# La dashboard Telegram è in Python (python/): qui si compila solo il daemon.
+all: $(DAEMON_TARGET)
 
 fusionmoduled: $(DAEMON_TARGET)
-telegram-dashboard: $(TELEGRAM_TARGET)
+python-dashboard:
+	@test -x python/telegram-dashboard || chmod +x python/telegram-dashboard
 
 test: $(FUSION_TEST_TARGET)
 	./$(FUSION_TEST_TARGET)
 
-test-telegram-dashboard: $(TELEGRAM_TEST_TARGET)
-	./$(TELEGRAM_TEST_TARGET)
+# Dashboard Telegram in Python: unittest con server HTTP locale, senza rete reale.
+PYTHON ?= python3
+test-python: python-dashboard
+	cd python && $(PYTHON) -m unittest discover -s tests -v
 
 # Convenzione GNU: "make check" esegue tutti i test.
-check: test test-telegram-dashboard
+check: test test-python
 
 # --- Link ---------------------------------------------------------------
 
@@ -70,19 +67,7 @@ $(DAEMON_TARGET): $(DAEMON_OBJS)
 $(FUSION_TEST_TARGET): $(FUSION_TEST_OBJS)
 	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(NETSNMP_LIBS)
 
-$(TELEGRAM_TARGET): $(TELEGRAM_OBJS)
-	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(TELEGRAM_LIBS)
-
-$(TELEGRAM_TEST_TARGET): $(TELEGRAM_TEST_OBJS)
-	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(TELEGRAM_LIBS)
-
 # --- Compilazione -------------------------------------------------------
-
-$(OBJ_DIR)/telegram_dashboard.o: src/telegram_dashboard.c | $(OBJ_DIR)
-	$(CC) $(ALL_CPPFLAGS) $(TELEGRAM_CFLAGS) $(ALL_CFLAGS) -c -o $@ $<
-
-$(OBJ_DIR)/test_telegram_dashboard.o: tests/test_telegram_dashboard.c | $(OBJ_DIR)
-	$(CC) $(ALL_CPPFLAGS) $(TELEGRAM_CFLAGS) $(ALL_CFLAGS) -c -o $@ $<
 
 $(OBJ_DIR)/%.o: src/%.c | $(OBJ_DIR)
 	$(CC) $(ALL_CPPFLAGS) $(NETSNMP_CFLAGS) $(ALL_CFLAGS) -c -o $@ $<
@@ -100,9 +85,13 @@ SYSCONFDIR ?= /etc/telemetria
 UNITDIR    ?= /etc/systemd/system
 MIB_SRC    ?= $(HOME)/MIB
 
-install: all
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(SYSCONFDIR) $(DESTDIR)$(UNITDIR)
-	install -m 755 $(DAEMON_TARGET) $(TELEGRAM_TARGET) $(DESTDIR)$(PREFIX)/bin/
+install: all python-dashboard
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/telemetry-dashboard \
+		$(DESTDIR)$(SYSCONFDIR) $(DESTDIR)$(UNITDIR)
+	install -m 755 $(DAEMON_TARGET) $(DESTDIR)$(PREFIX)/bin/
+	# La dashboard Telegram è in Python: si installa lo script e il suo pacchetto.
+	install -m 755 python/telegram-dashboard $(DESTDIR)$(PREFIX)/bin/telegram-dashboard
+	cp -r python/telemetry_dashboard $(DESTDIR)$(PREFIX)/lib/telemetry-dashboard/
 	install -m 644 packaging/systemd/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/
 	install -m 644 packaging/systemd/fusionmoduled.service $(DESTDIR)$(UNITDIR)/
 	test -e $(DESTDIR)$(SYSCONFDIR)/whitelist.conf || \
@@ -115,6 +104,7 @@ install: all
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/fusionmoduled $(DESTDIR)$(PREFIX)/bin/telegram-dashboard
+	rm -rf $(DESTDIR)$(PREFIX)/lib/telemetry-dashboard
 	rm -f $(DESTDIR)$(UNITDIR)/telemetria-protected.slice $(DESTDIR)$(UNITDIR)/fusionmoduled.service
 
 clean:

@@ -457,10 +457,13 @@ int process_scan(const char *proc_root, const process_whitelist_t *whitelist,
 	}
 	closedir(dir);
 
-	scan_log(log, "Scansione processi%s: %zu protetti (%zu in " CGROUP_LIMITED_SLICE
-		 ", %zu spostati), %zu limitabili, %zu esclusi, %zu scomparsi.",
-		 cgroup_root == NULL ? " (prova, nessun processo spostato)" : "",
-		 summary->protected_count, summary->misplaced_count, summary->moved_count,
-		 summary->limitable_count, summary->excluded_count, summary->vanished_count);
+	if (detailed || summary->moved_count > 0)
+	{
+		scan_log(log, "Scansione processi%s: %zu protetti (%zu in " CGROUP_LIMITED_SLICE
+			 ", %zu spostati), %zu limitabili, %zu esclusi, %zu scomparsi.",
+			 cgroup_root == NULL ? " (prova, nessun processo spostato)" : "",
+			 summary->protected_count, summary->misplaced_count, summary->moved_count,
+			 summary->limitable_count, summary->excluded_count, summary->vanished_count);
+	}
 	return 0;
 }

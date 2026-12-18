@@ -12,16 +12,16 @@
 
 /* Ultimi dati letti dal thread lettore, protetti dal mutex del lettore. */
 typedef struct {
-	fusion_module_metrics_t metrics;
-	int metrics_status;
-	unsigned long metrics_seq;
-	struct timespec metrics_time;
+	fusion_module_metrics_t metrics; // Metriche SNMP lette dal thread lettore
+	int metrics_status; // Stato della lettura delle metriche
+	unsigned long metrics_seq; // Sequenza della lettura delle metriche
+	struct timespec metrics_time; // Ora della lettura delle metriche
 
-	active_alarm_t alarms[SNMP_MAX_ACTIVE_ALARMS];
-	size_t alarm_count;
-	int alarm_status;
-	char alarm_error[SNMP_METRIC_ERROR_SIZE];
-	unsigned long alarm_seq;
+	active_alarm_t alarms[SNMP_MAX_ACTIVE_ALARMS]; // Allarmi attivi letti dal thread lettore
+	size_t alarm_count; // Numero di allarmi attivi
+	int alarm_status; // Stato della lettura degli allarmi
+	char alarm_error[SNMP_METRIC_ERROR_SIZE]; // Messaggio di errore della lettura degli allarmi
+	unsigned long alarm_seq; // Sequenza della lettura degli allarmi
 } snmp_snapshot_t;
 
 /*
@@ -30,23 +30,23 @@ typedef struct {
  * lettore e attivo nessun altro thread deve chiamare snmp_client_*.
  */
 typedef struct {
-	pthread_t thread;
-	pthread_mutex_t lock;
-	pthread_cond_t wake;
-	int running;
-	int stop;
-	unsigned int interval;
-	unsigned int alarm_interval;
-	struct timespec start_time;
-	snmp_snapshot_t shared;
+	pthread_t thread;// Thread che esegue la lettura SNMP in background
+	pthread_mutex_t lock; // Mutex per proteggere l'accesso allo snapshot condiviso
+	pthread_cond_t wake;  // Condvar per svegliare il thread lettore
+	int running;          // Flag che indica se il thread e in esecuzione
+	unsigned int interval;       // Intervallo di lettura delle metriche in secondi
+	unsigned int alarm_interval; // Intervallo di lettura degli allarmi in secondi
+	struct timespec start_time;  // Tempo di avvio del lettore
+	snmp_snapshot_t shared;      // Snapshot condiviso tra thread
+	int stop;             // Flag per richiedere l'arresto del thread
 
 	/* Stato usato solo da chi legge (avvio, poi il thread): non protetto dal mutex. */
-	struct timespec next_alarm_poll;
-	int alarm_polled;
-	snmp_snapshot_t scratch;
+	struct timespec next_alarm_poll; // Prossimo momento in cui interrogare gli allarmi
+	int alarm_polled;               // Flag che indica se gli allarmi sono stati interrogati almeno una volta
+	snmp_snapshot_t scratch;       // Snapshot temporaneo usato per la lettura senza bloccare il mutex
 } snmp_reader_t;
 
-int snmp_reader_start(snmp_reader_t *reader, unsigned int interval, unsigned int alarm_interval);
+int initialize_snmp_reader(snmp_reader_t *reader, unsigned int interval, unsigned int alarm_interval);
 void snmp_reader_stop(snmp_reader_t *reader);
 
 /* Copia le metriche; *seq resta 0 finche non c'e una lettura completata. */

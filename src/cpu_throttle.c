@@ -168,6 +168,17 @@ int choose_cpu_state (monitor_t *monitor,
 		if (sensor_status == 0)
 		{
 			monitor->sensor_missing_samples = 0;
+			if (monitor->sensor_missing_reported)
+			{
+				monitor->sensor_missing_reported = 0;
+				if (daemon_log_write(monitor->log,
+						     "Sensore %s di nuovo disponibile.",
+						     sensor_oid) != 0)
+				{
+					fprintf(stderr, "Errore scrittura log sensore temperatura.\n");
+					return EXIT_FAILURE;
+				}
+			}
 		}
 		else if (enforce_missing_sensor_policy(monitor) != EXIT_SUCCESS)
 		{
@@ -175,14 +186,18 @@ int choose_cpu_state (monitor_t *monitor,
 		}
 	if (sensor_status != 0)
 	{
-		int log_status = daemon_log_write(monitor->log,
-						  "Sensore %s non disponibile al campione %s; "
-						  "stato CPU invariato.",
-						  sensor_oid, timestamp);
-		if (log_status != 0)
+		if (!monitor->sensor_missing_reported)
 		{
-			fprintf(stderr, "Errore scrittura log sensore temperatura.\n");
-			return EXIT_FAILURE;
+			monitor->sensor_missing_reported = 1;
+			int log_status = daemon_log_write(monitor->log,
+							  "Sensore %s non disponibile al campione %s; "
+							  "stato CPU invariato.",
+							  sensor_oid, timestamp);
+			if (log_status != 0)
+			{
+				fprintf(stderr, "Errore scrittura log sensore temperatura.\n");
+				return EXIT_FAILURE;
+			}
 		}
 		return EXIT_SUCCESS;
 	}

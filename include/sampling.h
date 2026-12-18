@@ -16,6 +16,8 @@ int take_sample(monitor_t *monitor);
 int write_cpu_state_event(monitor_t *monitor, const char *timestamp,
 			  cpu_limit_state_t previous_state, int previous_pct);
 int track_snmp_status(monitor_t *monitor, const char *timestamp, int snmp_status);
+int log_snmp_errors(monitor_t *monitor, const fusion_module_metrics_t *metrics,
+		    int snmp_status);
 int schedule_next_sample(monitor_t *monitor, int *finished);
 int prepare_monitor(monitor_t *monitor);
 int run_sampling_loop(monitor_t *monitor);

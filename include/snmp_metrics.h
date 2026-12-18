@@ -30,14 +30,14 @@ typedef struct {
 } active_alarm_t;
 
 typedef struct {
-	const char *oid;
-	const char *unit;
-	double value;
-	char error[SNMP_METRIC_ERROR_SIZE];
+	const char *oid; // OID del sensore SNMP
+	const char *unit; // Unità di misura del sensore
+	double value; // Valore letto dal sensore
+	char error[SNMP_METRIC_ERROR_SIZE]; // Messaggio di errore della lettura del sensore
 } snmp_metric_t;
 
 typedef struct {
-	snmp_metric_t sensors[FUSION_SENSOR_COUNT];
+	snmp_metric_t sensors[FUSION_SENSOR_COUNT]; // Metriche dei sensori lette tramite SNMP
 } fusion_module_metrics_t;
 
 /*

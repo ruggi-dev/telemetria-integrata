@@ -100,12 +100,28 @@ int write_csv_row(FILE *file, const char *timestamp, const char *source,
 	return newline_result == EOF ? -1 : 0;
 }
 
+/**
+ * Scrive un numero decimale; se non entra in notazione fissa usa quella
+ * esponenziale, cosi il valore nel CSV resta leggibile da strtod.
+ * @return 0 se riesce, -1 se non entra in nessuna delle due forme.
+ */
+static int format_decimal(char *text, size_t size, double value)
+{
+	int written = snprintf(text, size, "%.6f", value);
+	if (written < 0 || (size_t)written >= size) {
+		written = snprintf(text, size, "%.6e", value);
+	}
+	return written < 0 || (size_t)written >= size ? -1 : 0;
+}
+
 /** Scrive una riga CSV il cui valore e un numero decimale. */
 int write_decimal_row(FILE *csv, const char *timestamp, const char *source,
 			     const char *metric, double value, const char *unit)
 {
 	char text[64];
-	snprintf(text, sizeof(text), "%.6f", value);
+	if (format_decimal(text, sizeof(text), value) != 0) {
+		return -1;
+	}
 	return write_csv_row(csv, timestamp, source, metric, text, unit, "");
 }
 
@@ -134,41 +150,26 @@ int write_system_rows(FILE *csv, const char *timestamp,
 }
 
 /**
- * Scrive nel CSV una riga per ogni sensore SNMP e registra gli errori nel log.
- * Se l'intera richiesta SNMP e fallita, l'errore comune viene registrato una
- * sola volta invece che una volta per sensore.
+ * Scrive nel CSV una riga per ogni sensore SNMP.
  * @return 0 se la scrittura riesce, -1 in caso di errore.
  */
-int write_snmp_rows(FILE *csv, daemon_log_t *log, const char *timestamp,
-			   const fusion_module_metrics_t *metrics, int snmp_status)
+int write_snmp_rows(FILE *csv, const char *timestamp,
+		    const fusion_module_metrics_t *metrics)
 {
-	if (snmp_status != 0) {
-		int log_status = daemon_log_write(log, "ERRORE SNMP: %s",
-						  metrics->sensors[0].error);
-		if (log_status != 0) {
-			return -1;
-		}
-	}
-
 	for (size_t i = 0; i < FUSION_SENSOR_COUNT; i++) {
 		const snmp_metric_t *metric = &metrics->sensors[i];
 		int sensor_failed = metric->error[0] != '\0';
 
-		if (sensor_failed && snmp_status == 0) {
-			int log_status = daemon_log_write(log, "ERRORE SNMP %s: %s",
-							  metric->oid, metric->error);
-			if (log_status != 0) {
-				return -1;
-			}
-		}
-
+		const char *error = metric->error;
 		char value_text[64] = "";
-		if (!sensor_failed) {
-			snprintf(value_text, sizeof(value_text), "%.6f", metric->value);
+		if (!sensor_failed && format_decimal(value_text, sizeof(value_text),
+						     metric->value) != 0) {
+			value_text[0] = '\0';
+			error = "valore non rappresentabile";
 		}
 
 		int row_status = write_csv_row(csv, timestamp, "snmp", metric->oid,
-					       value_text, metric->unit, metric->error);
+					       value_text, metric->unit, error);
 		if (row_status != 0) {
 			return -1;
 		}
@@ -196,28 +197,26 @@ int write_alarm_count_rows(FILE *csv, const char *timestamp,
 }
 
 /**
- * Salva nel CSV le metriche di un ciclo e registra gli eventuali errori SNMP.
+ * Salva nel CSV le metriche di un ciclo: metriche locali, sensori SNMP e
+ * conteggi allarmi.
  * @param csv File CSV aperto in scrittura.
- * @param log Log in cui registrare gli errori.
  * @param timestamp Data e ora associate al ciclo.
  * @param cpu_percent Utilizzo della CPU in percentuale.
  * @param io_mbps Velocita di lettura e scrittura dei dischi in MB/s.
  * @param metrics Letture ed eventuali errori dei sensori SNMP.
  * @param alarms Numero di allarmi attivi per gravita.
- * @param snmp_status Esito della richiesta SNMP; 0 indica successo.
  * @return 0 se il salvataggio riesce, -1 in caso di errore di scrittura.
  */
-int write_cycle_results(FILE *csv, daemon_log_t *log, const char *timestamp,
+int write_cycle_results(FILE *csv, const char *timestamp,
 			       double cpu_percent, double io_mbps,
 			       const fusion_module_metrics_t *metrics,
-			       const alarm_counts_t *alarms,
-			       int snmp_status)
+			       const alarm_counts_t *alarms)
 {
 	int system_status = write_system_rows(csv, timestamp, cpu_percent, io_mbps);
 	if (system_status != 0) {
 		return -1;
 	}
-	int snmp_rows_status = write_snmp_rows(csv, log, timestamp, metrics, snmp_status);
+	int snmp_rows_status = write_snmp_rows(csv, timestamp, metrics);
 	if (snmp_rows_status != 0) {
 		return -1;
 	}

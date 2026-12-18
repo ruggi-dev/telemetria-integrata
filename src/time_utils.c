@@ -90,7 +90,7 @@ double seconds_between(const struct timespec *start,
 int wait_for_deadline(const struct timespec *deadline)
 {
 	
-int wait_status;
+	int wait_status;
 
 	do
 	{
@@ -125,12 +125,15 @@ int advance_deadline(struct timespec *deadline, unsigned int interval,
 	if (skipped != NULL) {
 		*skipped = 0;
 	}
+
+	// Avanza la scadenza di un intervallo nominale.
 	int overflow = __builtin_add_overflow(deadline->tv_sec, interval,
 					      &deadline->tv_sec);
 	if (overflow) {
 		return -1;
 	}
 
+	// Calcola il ritardo rispetto all'istante corrente.
 	double delay = seconds_between(deadline, now);
 	while (delay >= interval) {
 		overflow = __builtin_add_overflow(deadline->tv_sec, interval,

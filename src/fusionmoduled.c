@@ -89,7 +89,7 @@ int main(int argc, char **argv)
 		return EXIT_FAILURE;
 	}
 
-	printf("pid:%d \n", getpid());
+	printf("pid: %d\n", getpid());
 
 	int handlers_status = install_stop_handlers();
 	if (handlers_status != 0) {
@@ -174,6 +174,7 @@ int main(int argc, char **argv)
 
 	if (options.enable_telegram_monitor)
 	{
+		// Crea processo figlio per telegram
 		int telegram_status = launch_telegram_monitor(&resources, csv_path,
 							      options.cpu_limit_sensor, &log);
 		if (telegram_status != EXIT_SUCCESS)
@@ -195,6 +196,7 @@ int main(int argc, char **argv)
 	monitor.cgroup_root = limit_root;
 	monitor.applied_limit_pct = limit_root != NULL ? CGROUP_LIMIT_PCT_NORMAL : -1;
 
+	// Prepara il monitor leggendo le metriche iniziali e calcolando la prima scadenza di campionamento.
 	int prepare_status = prepare_monitor(&monitor);
 	if (prepare_status != EXIT_SUCCESS)
 	{
@@ -203,7 +205,8 @@ int main(int argc, char **argv)
 
 	/* La sessione SNMP passa al thread lettore fino al suo arresto. */
 	snmp_reader_t snmp_reader;
-	int reader_status = snmp_reader_start(&snmp_reader, options.interval, ALARM_POLL_SECONDS);
+	// Avvia il thread lettore SNMP per raccogliere metriche e allarmi in background.
+	int reader_status = initialize_snmp_reader(&snmp_reader, options.interval, ALARM_POLL_SECONDS);
 	if (reader_status != 0)
 	{
 		perror("Avvio thread lettore SNMP");

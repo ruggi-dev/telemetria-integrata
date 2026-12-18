@@ -275,6 +275,10 @@ static int read_sensor_range(fusion_module_metrics_t *metrics, size_t first, siz
 	return 0;
 }
 
+/**
+ * Legge tutte le metriche dei sensori tramite SNMP.
+ * @return 0 se tutte le letture hanno avuto successo, -1 se almeno un gruppo di sensori ha fallito.
+ */
 int snmp_client_read_metrics(fusion_module_metrics_t *metrics)
 {
 	if (metrics == NULL) {
@@ -876,7 +880,10 @@ int snmp_client_init(const snmp_config_t *config)
 		return -1;
 	}
 
-	// inizializza la libreria SNMP e legge tutte le MIB disponibili
+	// inizializza la libreria SNMP e legge tutte le MIB disponibili;
+	// l'output diagnostico di Net-SNMP su stderr viene soppresso per non
+	// riempire il journal all'avvio (gli errori nostri restano su stderr).
+	snmp_disable_stderrlog();
 	init_snmp(SNMP_APP_NAME);
 	int oid_status = parse_all_oids();
 	if (oid_status != 0) {

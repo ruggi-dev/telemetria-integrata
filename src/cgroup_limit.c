@@ -123,7 +123,11 @@ int cgroup_protect_pid(const char *root, pid_t pid, daemon_log_t *log)
 {
 	char text[32];
 	// salva il PID come stringa nel buffer text
-	snprintf(text, sizeof(text), "%d", (int)pid);
+	int written = snprintf(text, sizeof(text), "%d", (int)pid);
+	if (written < 0 || (size_t)written >= sizeof(text)) {
+		daemon_log_write(log, "PID %d non rappresentabile.", (int)pid);
+		return -1;
+	}
 
 	// crea al bisogno il cgroup foglia: systemd puo' rimuoverlo quando resta vuoto
 	if (cgroup_ensure_dir(root, CGROUP_PROTECTED_CGROUP) != 0) {

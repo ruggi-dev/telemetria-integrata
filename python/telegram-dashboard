@@ -1,0 +1,30 @@
+#!/usr/bin/python3
+"""Lanciatore della dashboard Telegram.
+
+Quando è installato in /usr/local/bin trova il pacchetto in
+/usr/local/lib/telemetry-dashboard; quando è eseguito dai sorgenti lo trova
+nella stessa cartella. Gli argomenti sono quelli passati dal daemon C.
+"""
+
+import os
+import sys
+
+
+def _find_package_dir() -> str:
+    here = os.path.dirname(os.path.realpath(__file__))
+    candidates = [
+        here,  # esecuzione dai sorgenti: python/
+        os.path.join(os.path.dirname(here), "lib", "telemetry-dashboard"),  # prefix/bin
+        "/usr/local/lib/telemetry-dashboard",
+    ]
+    for candidate in candidates:
+        if os.path.isdir(os.path.join(candidate, "telemetry_dashboard")):
+            return candidate
+    return here
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, _find_package_dir())
+    from telemetry_dashboard.app import main
+
+    sys.exit(main())

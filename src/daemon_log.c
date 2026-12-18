@@ -39,6 +39,14 @@ static int format_local_now(char *buffer, size_t size, const char *format)
 	return 0;
 }
 
+/* Segnala un errore indicando la cartella corrente, dove viene cercato output/. */
+static void report_output_error(const char *message)
+{
+	char cwd[4096];
+	const char *where = getcwd(cwd, sizeof(cwd)) != NULL ? cwd : "?";
+	fprintf(stderr, "%s (directory corrente: %s)\n", message, where);
+}
+
 int daemon_log_open(daemon_log_t *log)
 {
 	if (log == NULL) {
@@ -49,7 +57,13 @@ int daemon_log_open(daemon_log_t *log)
 	int mkdir_status = mkdir("output", 0755);
 	if (mkdir_status != 0 && errno != EEXIST) // Se esiste già
 	{
-		perror("output");
+		report_output_error("Impossibile creare la cartella output");
+		return -1;
+	}
+	struct stat output_info;
+	if (stat("output", &output_info) != 0 || !S_ISDIR(output_info.st_mode))
+	{
+		report_output_error("output non e una directory");
 		return -1;
 	}
 
