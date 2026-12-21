@@ -793,9 +793,9 @@ log eventi circa ogni secondo. All'avvio la dashboard invia l'elenco dei comandi
 
 Le viste riportano l'ora del campione e non interrogano direttamente l'ECC800:
 usano i dati raccolti dal daemon. La dashboard principale viene aggiornata al
-massimo ogni dieci secondi, configurabili tramite
+massimo ogni sessanta secondi, configurabili tramite
 `DASHBOARD_UPDATE_INTERVAL_SECONDS` in `python/telemetry_dashboard/config.py`.
-La vista di categoria viene aggiornata al massimo ogni dieci secondi
+La vista di categoria viene aggiornata al massimo ogni sessanta secondi
 (`LIVE_VIEW_UPDATE_INTERVAL_SECONDS` nello stesso file).
 Rete e limiti Telegram possono ritardare gli aggiornamenti; se il daemon si
 arresta, l'ora del campione rimane invariata. I messaggi delle viste
