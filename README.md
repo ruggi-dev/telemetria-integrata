@@ -906,3 +906,58 @@ Per eliminare l'eseguibile generato:
 ```bash
 make clean
 ```
+
+## English summary
+
+The complete documentation is in Italian; this section is an overview.
+
+Telemetria integrata is a monitoring daemon for Linux and WSL 2 that samples
+local CPU and I/O usage and reads, via SNMPv3, the sensors of a Huawei
+FusionModule800 ECC800 controller: temperatures, humidity, PSU input power,
+UPS and battery states, physical-security contacts and active alarms. Samples
+and alarm transitions are recorded in CSV and log files; an optional Telegram
+dashboard shows the latest sample, per-category views, the alarm history and
+open/close notifications in a private chat. When the reference temperature
+rises, the daemon can throttle the CPU available to user processes.
+
+Components:
+
+- `fusionmoduled` (C): samples on a configurable interval (`-i`, default 1
+  second; the installed service uses 10), writes CSV, log and alarm-event
+  files, manages CPU throttling on cgroup v2 and, with `-t`, starts the
+  Telegram dashboard as a child process.
+- `telegram-dashboard` (Python 3): the Telegram bot. It keeps one main message
+  up to date, answers `/temperatura`, `/alimentazione`, `/sicurezza`,
+  `/sistema`, `/dashboard`, `/allarmi`, `/limitazione` and `/aiuto`, and
+  delivers alarm transitions and CPU-state changes as soon as they happen,
+  independently of the periodic refresh.
+
+Quick start:
+
+```bash
+sudo apt update
+sudo apt install build-essential pkg-config libsnmp-dev python3 python3-requests
+make
+sudo make install MIB_SRC=$HOME/MIB
+sudo nano /etc/telemetria/env        # SNMP credentials and Telegram token (0600)
+sudo systemctl daemon-reload
+sudo systemctl enable --now fusionmoduled
+```
+
+Notes:
+
+- When run as a service, CSV, log and event files are created under
+  `/var/lib/telemetria/output/` with a timestamp in the name at every start;
+  a new set is written only when the daemon restarts.
+- The daemon journal is read with `journalctl -u fusionmoduled.service`.
+- The main Telegram message is refreshed at most every 60 seconds
+  (`DASHBOARD_UPDATE_INTERVAL_SECONDS` and `LIVE_VIEW_UPDATE_INTERVAL_SECONDS`
+  in `python/telemetry_dashboard/config.py`). Alarm notifications, CPU-state
+  changes and command replies are event-driven and do not wait for that
+  interval. On HTTP 429 the bot suspends every request until the
+  `retry_after` delay expires.
+- CPU throttling requires root and cgroup v2; with cgroup v1, or on WSL
+  without cgroup v2, data collection continues with throttling disabled.
+
+For architecture, command-line options, the whitelist format, alarm
+thresholds and troubleshooting, see the Italian sections above.
