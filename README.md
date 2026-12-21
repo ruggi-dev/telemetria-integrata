@@ -254,23 +254,189 @@ durata è inferiore all'intervallo, non viene registrato alcun campione.
 ## Installazione come servizio
 
 Il daemon gira come root nella slice `telemetria-protected.slice`, che non
-viene mai limitata; `telegram-dashboard` è un suo figlio e ci resta.
+viene mai limitata; `telegram-dashboard` è un suo figlio e ci resta. Questa
+guida porta da zero a un servizio attivo e verificato: i passi vanno fatti
+in ordine, sulla macchina dove il monitor deve girare (Ubuntu o Ubuntu in
+WSL 2).
+
+Serve anche materiale che il repository non contiene:
+
+- le **credenziali SNMPv3** della centralina ECC800: indirizzo, utente,
+  livello di sicurezza e password, esattamente come configurati sulla
+  centralina;
+- un **bot Telegram** e il **chat ID numerico** del destinatario, con una
+  conversazione già avviata tra i due (vedi la sezione "Dashboard
+  Telegram");
+- i **file MIB Huawei** della centralina (`HUAWEI-ECC-MIB` e i moduli che
+  importa): Huawei li fornisce con la documentazione del FusionModule800 e
+  non sono inclusi nel repository.
+
+### Passo 1 — Pacchetti e codice
+
+```bash
+sudo apt update
+sudo apt install build-essential pkg-config libsnmp-dev git python3 python3-requests
+git clone https://github.com/ruggi-dev/telemetria-integrata.git
+cd telemetria-integrata
+```
+
+Se il progetto è già sulla macchina, salta il `git clone` ed entra nella
+sua cartella.
+
+### Passo 2 — File MIB in $HOME/MIB
+
+```bash
+mkdir -p "$HOME/MIB"
+# copia qui i file MIB della centralina, poi controlla:
+ls "$HOME/MIB"
+```
+
+Nell'elenco deve comparire almeno `HUAWEI-ECC-MIB` (con i moduli che
+importa); i file in genere hanno estensione `.mib` o `.txt`. Servono al
+daemon per tradurre i nomi simbolici dei 50 OID dei sensori: senza di essi
+le letture SNMP falliscono.
+
+### Passo 3 — Compilazione
+
+```bash
+make
+./build/fusionmoduled --version
+```
+
+Il secondo comando deve stampare la versione (`fusionmoduled 1.0.0`): se
+compare, il daemon è compilato correttamente.
+
+### Passo 4 — Test (consigliato)
+
+```bash
+make check
+```
+
+Alla fine devono comparire `Tutti i test fusionmodule sono stati superati.`
+per il daemon e `OK` per la dashboard. I test usano una `/proc` finta e un
+server HTTP locale: non toccano la centralina, non contattano Telegram e
+non richiedono root.
+
+### Passo 5 — Installazione
+
+```bash
+sudo make install MIB_SRC=$HOME/MIB
+```
+
+Cosa finisce al posto giusto:
+
+| Percorso | Contenuto |
+|---|---|
+| `/usr/local/bin/fusionmoduled` | il daemon |
+| `/usr/local/bin/telegram-dashboard` | lo script della dashboard |
+| `/usr/local/lib/telemetry-dashboard/` | il pacchetto Python della dashboard |
+| `/etc/systemd/system/` | le unit `fusionmoduled.service` e `telemetria-protected.slice` |
+| `/usr/local/share/telemetria/mib/` | i MIB copiati da `MIB_SRC` |
+| `/etc/telemetria/whitelist.conf` e `env` | creati **solo se non esistono già**: le modifiche successive non vengono mai sovrascritte |
+
+`MIB_SRC` va passato esplicitamente perché con `sudo` `$HOME` diventa
+`/root`: senza di esso i MIB non verrebbero copiati.
+
+### Passo 6 — Credenziali in /etc/telemetria/env
+
+Apri il file che l'installazione ha già creato:
+
+```bash
+sudo nano /etc/telemetria/env
+```
+
+e sostituisci i valori di esempio con quelli veri (il file è già `0600`
+proprietario root, solo root può leggerlo):
+
+| Variabile | Significato |
+|---|---|
+| `ECC_HOST` | indirizzo della centralina |
+| `SNMP_USER` | utente SNMPv3 configurato sulla centralina |
+| `SNMP_SEC_LEVEL` | `noAuthNoPriv`, `authNoPriv` o `authPriv` |
+| `SNMP_AUTH_PROTO` | `MD5`, `SHA`, `SHA-1`, `SHA-224`, `SHA-256`, `SHA-384`, `SHA-512` |
+| `ECC800_SNMP_AUTH_PASS` | password di autenticazione |
+| `SNMP_PRIV_PROTO` | `DES`, `AES`, `AES-128`, `AES-192`, `AES-256` |
+| `ECC800_SNMP_PRIV_PASS` | password di cifratura |
+| `TELEGRAM_BOT_TOKEN` | token completo del bot (da @BotFather) |
+| `TELEGRAM_BOT_ID` | chat ID **numerico del destinatario**, non del bot; negativo se è un gruppo |
+
+Con `authPriv` servono tutte e quattro le voci di autenticazione e
+cifratura; con livelli inferiori le corrispondenti si possono omettere.
+Facoltativa: `ECC_CLOCK_OFFSET_SECONDS`, la correzione dell'ora della
+centralina. Le password vanno solo in questo file: mai nel repository,
+negli argomenti del comando o nei log.
+
+Il file viene letto all'avvio del servizio: dopo ogni modifica serve
+riavviare con `sudo systemctl restart fusionmoduled`.
+
+### Passo 7 — Avvio del servizio
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now fusionmoduled
+systemctl status fusionmoduled
+```
+
+Lo stato deve essere `active (running)`. Se invece compare `failed`, lo
+stesso `status` mostra in fondo le ultime righe di errore del journal,
+utili per la tabella del Passo 9.
+
+### Passo 8 — Verifica
+
+```bash
+journalctl -u fusionmoduled.service -b
+systemd-cgls -u telemetria-protected.slice
+ls -lt /var/lib/telemetria/output/ | head
+```
+
+Nel journal, in quest'ordine, devono comparire:
+
+- `Avvio; host SNMP: ...; CSV: ...`, seguita dalle righe `Eventi allarmi:`,
+  `CSV:` e `Log:` con i percorsi reali dei tre file: sono la verità su dove
+  il daemon sta scrivendo;
+- una riga sulla limitazione CPU, attiva o disattivata;
+- `Monitor Telegram avviato (PID: ...)`;
+- `Dashboard Telegram creata.` e `Connessione Telegram riuscita.`
+
+`systemd-cgls` deve mostrare **due** processi nella slice: il daemon e
+`telegram-dashboard`. In `/var/lib/telemetria/output/` compaiono i file di
+questo avvio, con data e ora nel nome; il CSV cresce di righe ogni 10
+secondi. In chat arrivano il messaggio di connessione e il messaggio
+della dashboard, aggiornato al massimo ogni 60 secondi.
+
+### Passo 9 — Se qualcosa va storto
+
+| Sintomo nel journal | Causa probabile | Rimedio |
+|---|---|---|
+| `Imposta l'host come argomento, con -H o con ECC_HOST.` (o la riga analoga per le altre variabili) | `env` vuoto, o una variabile con il nome scritto male | ricontrolla i nomi esatti della tabella del Passo 6 |
+| `ERRORE: inizializzazione SNMP fallita (vedi stderr)` | centralina irraggiungibile o credenziali errate | prova l'indirizzo con `ping` e le credenziali con `scripts/ecc-check` |
+| `ERRORE: protocollo SNMP v3 non valido` | protocollo fuori dagli elenchi del Passo 6 | usa uno dei valori indicati |
+| `Imposta TELEGRAM_BOT_TOKEN e TELEGRAM_BOT_ID` | variabili Telegram mancanti in `env` | aggiungile, poi `sudo systemctl restart fusionmoduled` |
+| manca `Connessione Telegram riuscita.` | la chat non ha mai scritto al bot, oppure il chat ID è sbagliato | vedi la sezione "Dashboard Telegram" |
+| `Limitazione CPU disattivata: ...` | cgroup v1, o WSL senza cgroup v2 | previsto in quel caso: la raccolta continua senza limiti |
+
+### Aggiornare un'installazione esistente
+
+Dopo ogni modifica al codice:
 
 ```bash
 make
 sudo make install MIB_SRC=$HOME/MIB
-sudo nano /etc/telemetria/env        # credenziali SNMP e Telegram (0600)
-sudo systemctl daemon-reload
-sudo systemctl enable --now fusionmoduled
-systemd-cgls -u telemetria-protected.slice
+sudo systemctl restart fusionmoduled
 ```
 
-`make install` copia i binari in `/usr/local/bin`, le unit in
-`/etc/systemd/system`, i MIB in `/usr/local/share/telemetria/mib` e, solo se
-non esistono già, `/etc/telemetria/whitelist.conf` e `/etc/telemetria/env`.
-`MIB_SRC` va passato esplicitamente perché con `sudo` `$HOME` diventa `/root`.
-CSV e log finiscono in `/var/lib/telemetria/output/`.
-`sudo make uninstall` rimuove binari e unit, non la configurazione.
+Il riavvio crea nuovi CSV, log ed eventi con il nuovo timestamp: i file
+degli avvii precedenti restano in `/var/lib/telemetria/output/`.
+
+### Disinstallazione
+
+```bash
+sudo systemctl disable --now fusionmoduled
+sudo make uninstall
+```
+
+Rimuove binari e unit; non tocca `/etc/telemetria/` (credenziali,
+whitelist) né i dati in `/var/lib/telemetria/`.
 
 ## Limitazione CPU dei processi utente
 
@@ -911,13 +1077,13 @@ make clean
 
 The complete documentation is in Italian; this section is an overview.
 
-Telemetria integrata is a monitoring daemon for Linux and WSL 2 that samples
+Telemetria integrata is a monitoring daemon for Linux that samples
 local CPU and I/O usage and reads, via SNMPv3, the sensors of a Huawei
 FusionModule800 ECC800 controller: temperatures, humidity, PSU input power,
 UPS and battery states, physical-security contacts and active alarms. Samples
 and alarm transitions are recorded in CSV and log files; an optional Telegram
 dashboard shows the latest sample, per-category views, the alarm history and
-open/close notifications in a private chat. When the reference temperature
+open/close notifications in a private Telegram chat. When the reference temperature
 rises, the daemon can throttle the CPU available to user processes.
 
 Components:
