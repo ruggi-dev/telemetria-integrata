@@ -6,6 +6,4 @@ __pycache__/
 
 # Di scripts/ si tracciano solo i file elencati qui sotto.
 scripts/*
-!scripts/analisi/
-!scripts/csv_analysis.py
 !scripts/ecc-check

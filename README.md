@@ -148,8 +148,6 @@ e le credenziali corrispondenti alla configurazione ECC800, ad esempio:
 # SNMPv3 (parametri comuni)
 # Tutte le variabili vanno esportate (export) nella stessa shell che avvia il
 # daemon: una variabile senza export non è visibile al programma.
-# Le variabili SNMP_DORADO_HOST, DORADO_SNMP_AUTH_PASS e DORADO_SNMP_PRIV_PASS
-# riguardano lo storage Dorado e non sono lette da fusionmoduled.
 # Non salvare le password reali nel repository.
 export SNMP_USER='utente-snmp'
 export SNMP_AUTH_PROTO='SHA256'
@@ -195,7 +193,7 @@ Il processo rimane in primo piano e termina con `Ctrl+C` o `SIGTERM`.
 fusionmoduled [opzioni] [agente]
 ```
 
-L'agente si indica come argomento posizionale oppure con `-H`
+L'host si indica come argomento posizionale oppure con `-H`
 (non entrambi); se manca si usa `ECC_HOST`. Sono accettati `host`,
 `host:porta` e `udp:host:porta`. Le opzioni SNMP usano le stesse lettere di
 `snmpget`/`snmpwalk` e hanno la precedenza sulle variabili d'ambiente.
